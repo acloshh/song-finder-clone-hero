@@ -57,7 +57,8 @@ GUITAR_MODEL_NAME_V1 = "guitar_v1"
 BASS_MODEL_NAME_V1 = "bass_v1"
 
 WINNING_DRUMS_MODE = "v12_clean" if (CHECKPOINTS_DIR / "drums_conformer_v12_best.pt").is_file() else "v11_ens"
-WINNING_GUITAR_ENSEMBLE = "v12_gen" if (CHECKPOINTS_DIR / "guitar_transformer_v12_best.pt").is_file() else "v10_ens"
+GUITAR_V12_CKPT_PATH = CHECKPOINTS_DIR / "guitar_transformer_v12_best.pt"
+WINNING_GUITAR_ENSEMBLE = "v12_gen" if GUITAR_V12_CKPT_PATH.is_file() else "v10_ens"
 
 
 def _resolve_drums_paths() -> tuple[str, Path, Path]:
@@ -126,6 +127,7 @@ _MODELS = {
     "drum_refiner_v11_sess": None,
     "drum_refiner_v11_meta": None,
     "guitar_sess": None,
+    "guitar_v12_model": None,
     "guitar_meta": None,
     "guitar_v7_sess": None,
     "guitar_v7_meta": None,
@@ -345,6 +347,16 @@ def _ensure_models() -> tuple:
             except Exception as exc:
                 log.warning("Basic Pitch preload failed: %s", exc)
 
+            guitar_v12_model = None
+            if WINNING_GUITAR_ENSEMBLE == "v12_gen":
+                try:
+                    from guitar_transformer_v12 import load_guitar_v12_model
+
+                    guitar_v12_model = load_guitar_v12_model(GUITAR_V12_CKPT_PATH, device=torch_dev_str)
+                except Exception as exc:
+                    log.warning("Guitar V12 checkpoint failed to load (%s); falling back to deprecated flow", exc)
+                    guitar_v12_model = None
+
             _MODELS.update(
                 sess=sess,
                 meta=meta,
@@ -363,6 +375,7 @@ def _ensure_models() -> tuple:
                 drum_refiner_v11_sess=drum_refiner_v11_sess,
                 drum_refiner_v11_meta=drum_refiner_v11_meta,
                 guitar_sess=guitar_sess,
+                guitar_v12_model=guitar_v12_model,
                 guitar_meta=guitar_meta,
                 guitar_v7_sess=guitar_v7_sess,
                 guitar_v7_meta=guitar_v7_meta,
@@ -456,6 +469,8 @@ def _active_guitar_model_desc() -> str | None:
     v6_ok = GUITAR_V6_ONNX_PATH.is_file() and GUITAR_V6_META_PATH.is_file()
     v7_ok = GUITAR_V7_ONNX_PATH.is_file() and GUITAR_V7_META_PATH.is_file()
     v5_ok = GUITAR_V5_ENC_ONNX_PATH.is_file() and GUITAR_V5_DEC_ONNX_PATH.is_file()
+    if WINNING_GUITAR_ENSEMBLE == "v12_gen" and _MODELS.get("guitar_v12_model") is not None:
+        return "guitar_transformer_v12(grid_seq2seq+best_of_8+verifier)"
     if WINNING_GUITAR_ENSEMBLE == "v10_ens" and GUITAR_MODEL_NAME == GUITAR_MODEL_NAME_V3 and v7_ok and v6_ok and v5_ok and v4_ok and v2_ok and v1_ok:
         return "guitar_v1+v2+v3+v4+v6+v7+v5on+yourmt3+fretformer2(v10_ens)"
     if WINNING_GUITAR_ENSEMBLE in ("v8_ens", "v10_ens") and GUITAR_MODEL_NAME == GUITAR_MODEL_NAME_V3 and v7_ok and v6_ok and v5_ok and v4_ok and v2_ok and v1_ok:
@@ -662,6 +677,7 @@ async def api_create(
                     guitar_v5_enc_sess=_MODELS["guitar_v5_enc_sess"],
                     guitar_v5_dec_sess=_MODELS["guitar_v5_dec_sess"],
                     guitar_ensemble_mode=WINNING_GUITAR_ENSEMBLE,
+                    guitar_v12_model=_MODELS.get("guitar_v12_model"),
                     fretformer_v2=_MODELS["fretformer_v2"],
                     bass_v1_sess=_MODELS["bass_v1_sess"],
                     on_progress=lambda stage, pct, msg: _set_job(

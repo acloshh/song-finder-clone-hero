@@ -1,4 +1,13 @@
-"""Guitar split-head blending, ONNX inference wrappers, and heuristic fallback."""
+"""Guitar pipelines.
+
+FASE 4 (V12): ``v12_gen`` is the clean, default flow: Seq2Seq Transformer over the Beat This! grid +
+Best-of-N verifier (``run_guitar_v12_gen``). It never touches ``guitar_v1..v7`` (frame-level ONNX heads) nor the
+CQT-clustering / riff-lock heuristics of ``guitar_decoder``.
+
+DEPRECATED (kept only as legacy fallback when no V12 checkpoint exists): split-head blending, ONNX inference
+wrappers (``predict_guitar_onnx`` / ``predict_guitar_v2_onnx``), ``blend_guitar_v7_split_heads`` and the
+``v1234 / v7_ens / v8_ens / v10_ens`` modes.
+"""
 from __future__ import annotations
 
 import logging
@@ -40,6 +49,13 @@ V7_GUITAR_DECODER_CFG = {
     "local_pitch_blend": 0.12,
     "use_mag_pitch_dir": True,
 }
+
+GUITAR_MODE_V12_GEN = "v12_gen"
+LEGACY_GUITAR_MODES = ("v1234", "v1_v4", "v12346", "v146", "v12346_v5on", "v7_ens", "v8_ens", "v10_ens")
+V12_GEN_N_CANDIDATES = 8
+V12_GEN_BLOCK_BARS = 8
+V12_GEN_TOP_P = 0.92
+V12_GEN_TEMPERATURE = 0.9
 
 V8_YOURMT3_FUSE_WEIGHTS = (1.0, 0.35)
 # V9 Neural Bass v1 (verified +29.47 pts over DSP on 4-slice Blind: 75.74% vs 46.27%, onset_th calibrated on Dev)
@@ -308,3 +324,85 @@ def predict_guitar_v2_onnx(
     return out
 
 
+def resolve_guitar_mode(requested: str, v12_model_available: bool) -> str:
+    """``v12_gen`` when requested and a V12 model is loaded; otherwise warn and fall back to the deprecated flow."""
+    if requested == GUITAR_MODE_V12_GEN:
+        if v12_model_available:
+            return GUITAR_MODE_V12_GEN
+        log.warning("guitar v12_gen requested but no guitar_transformer_v12 checkpoint is loaded; using deprecated v10_ens")
+        return "v10_ens"
+    if requested in LEGACY_GUITAR_MODES:
+        log.info("guitar mode %r is DEPRECATED (V12 uses %r)", requested, GUITAR_MODE_V12_GEN)
+    return requested
+
+
+def run_guitar_v12_gen(
+    model,
+    lead_mono: np.ndarray,
+    beats: list[float],
+    downbeat_p: int,
+    time_sig: int,
+    bpm: float,
+    ymt3_notes: list[dict] | None = None,
+    *,
+    n_candidates: int = V12_GEN_N_CANDIDATES,
+    block_bars: int = V12_GEN_BLOCK_BARS,
+    top_p: float = V12_GEN_TOP_P,
+    temperature: float = V12_GEN_TEMPERATURE,
+    device: str = "cpu",
+    res: int = RES,
+    seed: int = 1234,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> tuple[list[dict], dict]:
+    """Clean V12 flow: Transformer grid generation + Best-of-N verifier, block by block.
+
+    Returns ``(guitar_notes, info)``. Notes use the renderer format ``{tick, t, lanes, len, hopo, tap}``.
+    Legacy ``guitar_v1..v7`` / ``guitar_decoder`` code is intentionally never referenced here.
+    """
+    import torch
+
+    from guitar_transformer_v12 import (
+        build_block_grid,
+        compute_stem_features,
+        segment_beats_into_blocks,
+        slot_notes_to_chart_notes,
+    )
+    from guitar_verifier_v12 import RiffMemory, best_of_n_block
+
+    info: dict = {
+        "mode": GUITAR_MODE_V12_GEN, "blocks": 0, "candidates": int(n_candidates), "ymt3": bool(ymt3_notes),
+        "zero_violation_blocks": 0, "mean_score": 0.0, "riff_refs": 0,
+    }
+    if len(beats) < 2 or lead_mono is None or len(lead_mono) < SAMPLE_RATE:
+        return [], info
+    stem = compute_stem_features(np.asarray(lead_mono, dtype=np.float32), sr=SAMPLE_RATE, hop=HOP_LENGTH)
+    blocks = segment_beats_into_blocks(len(beats), downbeat_p, time_sig, block_bars)
+    memory = RiffMemory()
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    if device != "cpu":
+        gen = torch.Generator(device=device).manual_seed(int(seed))
+    ymt3_sorted = sorted(ymt3_notes, key=lambda n: n["start"]) if ymt3_notes else None
+    notes: list[dict] = []
+    score_acc: list[float] = []
+    for bi, (lo, nb) in enumerate(blocks):
+        grid = build_block_grid(beats, lo, nb, time_sig, downbeat_p, bpm=bpm)
+        res_b = best_of_n_block(
+            model, stem, ymt3_sorted, grid, memory,
+            n=n_candidates, top_p=top_p, temperature=temperature, device=device, generator=gen,
+        )
+        notes.extend(slot_notes_to_chart_notes(res_b.notes, grid, res=res))
+        win = res_b.scores[res_b.winner]
+        score_acc.append(win.total)
+        info["zero_violation_blocks"] += int(win.violations == 0)
+        info["riff_refs"] += int(res_b.ref_rho > 0.5)
+        if on_progress:
+            on_progress(bi + 1, len(blocks))
+    notes.sort(key=lambda n: n["tick"])
+    for i, n in enumerate(notes):  # global sustain trim across block borders
+        if n["len"] and i + 1 < len(notes) and notes[i + 1]["tick"] - n["tick"] - 32 < n["len"]:
+            n["len"] = max(0, notes[i + 1]["tick"] - n["tick"] - 32)
+            if n["len"] < res // 4:
+                n["len"] = 0
+    info["blocks"] = len(blocks)
+    info["mean_score"] = float(np.mean(score_acc)) if score_acc else 0.0
+    return notes, info

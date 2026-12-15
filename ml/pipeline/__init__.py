@@ -61,6 +61,10 @@ from pipeline.drums_pipeline import (
     quantize_drum_hits,
 )
 from pipeline.guitar_pipeline import (
+    GUITAR_MODE_V12_GEN,
+    LEGACY_GUITAR_MODES,
+    resolve_guitar_mode,
+    run_guitar_v12_gen,
     V7_GUITAR_DECODER_CFG,
     V7_GUITAR_HEAD_WEIGHTS,
     V8_YOURMT3_FUSE_WEIGHTS,

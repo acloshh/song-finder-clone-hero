@@ -44,6 +44,9 @@ from pipeline.drums_pipeline import (
     quantize_drum_hits,
 )
 from pipeline.guitar_pipeline import (
+    GUITAR_MODE_V12_GEN,
+    resolve_guitar_mode,
+    run_guitar_v12_gen,
     V7_GUITAR_DECODER_CFG,
     V8_YOURMT3_FUSE_WEIGHTS,
     V9_BASS_ONSET_TH,
@@ -300,6 +303,7 @@ def process_audio_to_sng(
     guitar_v5_enc_sess: ort.InferenceSession | None = None,
     guitar_v5_dec_sess: ort.InferenceSession | None = None,
     guitar_ensemble_mode: str = "v10_ens",
+    guitar_v12_model: object | None = None,
     fretformer_v2: object | None = None,
     bass_v1_sess: ort.InferenceSession | None = None,
     use_neural_beats: bool = True,
@@ -572,9 +576,12 @@ def process_audio_to_sng(
     bp_notes = None
     ymt3_notes = None
     used_yourmt3 = False
+    active_guitar_mode = resolve_guitar_mode(guitar_ensemble_mode, guitar_v12_model is not None)
+    use_v12_gen = active_guitar_mode == GUITAR_MODE_V12_GEN
+    guitar_v12_info: dict = {}
     if want_guitar and lead_stereo is not None:
         bp_raw = None
-        if use_basic_pitch:
+        if use_basic_pitch and not use_v12_gen:
             try:
                 from pitch_transcriber import transcribe_lead_midi_onnx
 
@@ -624,7 +631,33 @@ def process_audio_to_sng(
     g_hopo_probs = None
     g_tap_probs = None
     g_probs_27 = None
-    if want_guitar and lead_stereo is not None:
+    if want_guitar and lead_stereo is not None and use_v12_gen:
+        # FASE 4 clean flow: Transformer over the Beat This! grid + Best-of-N verifier. No guitar_v1..v7 / CQT / riff-lock.
+        say("guitar", 74, "Generando Guitarra V12 (Transformer sobre grilla + Best-of-N=8 con verificador)...")
+        try:
+            v12_dev = str(next(guitar_v12_model.parameters()).device)
+            guitar_notes, guitar_v12_info = run_guitar_v12_gen(
+                guitar_v12_model,
+                lead_mono,
+                beats,
+                int(downbeat_p),
+                int(time_sig),
+                float(bpm),
+                ymt3_notes,
+                device=v12_dev,
+                res=RES,
+                on_progress=lambda i, n: say("guitar", 74 + int(8 * i / max(1, n)), f"Guitarra V12: bloque {i}/{n} (Best-of-8)..."),
+            )
+            guitar_mode = GUITAR_MODE_V12_GEN
+            used_guitar_ai = bool(guitar_notes)
+        except Exception as exc:
+            log.warning("Chart pipeline fallback triggered (%s): %s", "guitar_v12_gen", exc)
+            guitar_notes = []
+        if not guitar_notes:
+            say("guitar", 76, "Analizando pista aislada de guitarra/otros...")
+            guitar_notes = build_guitar_from_other_stem(lead_mono, to_tick, duration, sensitivity=sensitivity, res=RES)
+            guitar_mode = "heuristic_fallback"
+    elif want_guitar and lead_stereo is not None:
         gtr_mono = lead_mono
         if guitar_sess is not None and guitar_meta is not None:
             is_v2 = int(guitar_meta.get("version", 1)) >= 2
@@ -1048,14 +1081,15 @@ def process_audio_to_sng(
             from structure_analyzer import annotate_guitar_hopos, extract_solo_ranges, generate_star_power_phrases
 
             if guitar_notes:
-                annotate_guitar_hopos(
-                    guitar_notes,
-                    res=RES,
-                    sections=sections_ev,
-                    hopo_probs=g_hopo_probs,
-                    tap_probs=g_tap_probs,
-                    fps=GUITAR_FPS,
-                )
+                if guitar_mode != GUITAR_MODE_V12_GEN:  # V12 predicts HOPO/TAP itself
+                    annotate_guitar_hopos(
+                        guitar_notes,
+                        res=RES,
+                        sections=sections_ev,
+                        hopo_probs=g_hopo_probs,
+                        tap_probs=g_tap_probs,
+                        fps=GUITAR_FPS,
+                    )
                 # Preserve Fretformer 2 human-authored HOPO & Tap annotations safely (respecting C3 single-note rules)
                 if ff2_hopo_ticks or ff2_tap_ticks:
                     for idx_n, n in enumerate(guitar_notes):
@@ -1229,6 +1263,7 @@ def process_audio_to_sng(
         "toms": toms,
         "stemsIncluded": include_stems,
         "guitarAi": used_guitar_ai,
+        "guitarV12": guitar_v12_info,
         "fretformerV2": used_fretformer_v2,
         "drumsConformerV11": conformer_v11_used,
         "strumDrums": strum_used,
