@@ -604,6 +604,22 @@ def _find_prediction_file(pred_dir: Path, song_id: str) -> Path | None:
     return None
 
 
+def _resolve_ref_chart_path(songs_root: Path, entry: dict[str, Any]) -> Path | None:
+    """Resolve reference chart across both local catalog layout and unpacked cloud shard layout."""
+    rel = entry.get("rel_chart_path")
+    if rel:
+        cand = songs_root / rel
+        if cand.is_file():
+            return cand
+    sid = entry.get("id")
+    if sid:
+        for cname in ("notes.mid", "notes.chart"):
+            cand = songs_root / sid / cname
+            if cand.is_file():
+                return cand
+    return None
+
+
 def evaluate_v12_suite(
     catalog_path: Path,
     splits_path: Path,
@@ -641,8 +657,8 @@ def evaluate_v12_suite(
             if entry is None:
                 missing += 1
                 continue
-            ref_path = songs_root / entry["rel_chart_path"]
-            if not ref_path.is_file():
+            ref_path = _resolve_ref_chart_path(songs_root, entry)
+            if ref_path is None:
                 missing += 1
                 continue
             ref_ev = load_chart_events(ref_path, delay_sec=float(entry.get("delay_sec", 0.0)))
