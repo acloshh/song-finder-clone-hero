@@ -267,11 +267,11 @@ def _ensure_models() -> tuple:
 
             drums_conformer_v11_ready = False
             try:
-                from drums_conformer_v11 import is_drums_conformer_v11_available
+                from drums_conformer_v11 import is_drums_conformer_v11_available, is_drums_conformer_v12_available
 
-                drums_conformer_v11_ready = bool(is_drums_conformer_v11_available())
+                drums_conformer_v11_ready = bool(is_drums_conformer_v12_available() or is_drums_conformer_v11_available())
             except Exception as exc:
-                log.warning("DrumsConformerV11 check failed: %s", exc)
+                log.warning("DrumsConformerV11/V12 check failed: %s", exc)
                 drums_conformer_v11_ready = False
 
             strum_drums_ready = False
@@ -406,6 +406,11 @@ def _active_drums_model_desc() -> str:
     cqt_ok = TOM_CQT_ONNX_PATH.is_file()
     ref10_ok = DRUM_REFINER_V10_ONNX_PATH.is_file()
     ref11_ok = DRUM_REFINER_V11_ONNX_PATH.is_file()
+    if WINNING_DRUMS_MODE == "v12_clean":
+        parts = ["drums_conformer_v12"]
+        if ref11_ok:
+            parts.append("refiner_v11")
+        return "+".join(parts) + "(v12_clean)"
     if WINNING_DRUMS_MODE == "v11_ens" and d4_ok and d5_ok and d7_ok and d8_ok:
         parts = ["drums_pro_v1+v4+v5+v7+v8"]
         if _MODELS.get("drums_conformer_v11_ready"):
@@ -798,7 +803,7 @@ async def api_drums(
                 drums_mode=WINNING_DRUMS_MODE,
                 extras_out=drum_extras,
             )
-            if active_d_mode in ("v7_ens", "v8_ens", "v10_ens", "v11_ens"):
+            if active_d_mode in ("v7_ens", "v8_ens", "v10_ens", "v11_ens", "v12_clean"):
                 hits = probs_to_hits(
                     probs,
                     active_thresholds,

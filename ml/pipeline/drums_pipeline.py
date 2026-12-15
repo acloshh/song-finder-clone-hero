@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable
+from pathlib import Path
+from typing import Callable, Sequence
 
 import numpy as np
 import onnxruntime as ort
 
 from config import CLASS_TO_CH, DRUM_CLASSES, FPS, NUM_CLASSES, SAMPLE_RATE
 from guitar_decoder import compute_quantized_ticks
-from metrics import MIN_GAP_FRAMES, pick_peaks
+from metrics import MIN_GAP_FRAMES, compute_dynamic_min_gap_frames, pick_peaks
 from pipeline.audio_io import RES, predict_drums_onnx, predict_multichannel_onnx
 
 log = logging.getLogger("pipeline.drums")
@@ -63,6 +64,15 @@ V11_DRUM_W_V14 = (0.00, 0.00, 0.0975, 0.00, 0.00, 0.00, 0.00, 0.00)
 V11_DRUM_REF10_WEIGHTS = (0.00, 0.00, 0.00, 0.40, 0.00, 0.40, 0.00, 0.45)
 V11_DRUM_REF11_WEIGHTS = (0.00, 0.00, 0.00, 0.00, 0.35, 0.00, 0.00, 0.00)
 V11_DRUM_THRESHOLDS = list(V10_DRUM_THRESHOLDS)
+
+# V12 Clean 2-Model Pro Drums pipeline: DrumsConformerV11 (V12) + DrumOnsetRefinerV11 (2-pass song-relative)
+# Excludes legacy drums_pro_v1/v4/v5/v7/v8, TomCQTNetV8, DrumOnsetRefinerV10, and STRUM.
+V12_DRUM_REF11_WEIGHTS = (0.15, 0.15, 0.20, 0.45, 0.40, 0.45, 0.25, 0.50)
+V12_DRUM_THRESHOLDS = [0.50, 0.50, 0.50, 0.55, 0.52, 0.55, 0.55, 0.55]
+V12_DRUM_DECODER_CFG = {
+    **V7_DRUM_DECODER_CFG,
+    "use_dynamic_gap": True,
+}
 _CH_TO_CLASS = {pair: idx for idx, pair in enumerate(CLASS_TO_CH)}
 
 
@@ -147,10 +157,159 @@ def hits_to_class_times(hits: list[dict]) -> list[np.ndarray]:
     return [np.sort(np.asarray(b, dtype=np.float64)) for b in buckets]
 
 
+def infer_pro_drums_v12_clean(
+    drums_stereo: np.ndarray,
+    *,
+    drum_refiner_v11_sess=None,
+    conformer_model=None,
+    conformer_ckpt: Path | None = None,
+    temperatures: Sequence[float] | np.ndarray | None = None,
+    thresholds: Sequence[float] | None = None,
+    refiner_weights: Sequence[float] = V12_DRUM_REF11_WEIGHTS,
+    use_drumsep: bool = True,
+    ds_parts: dict[str, np.ndarray] | None = None,
+    device: str | None = None,
+    seg_frames: int = 1024,
+    overlap: float = 0.5,
+    on_drumsep: Callable[[], None] | None = None,
+    extras_out: dict | None = None,
+) -> tuple[np.ndarray, list[float], bool, str]:
+    """V12 Clean 2-Model Pro Drums inference: DrumsConformerV11 (V12) + DrumOnsetRefinerV11 (2-pass).
+
+    Strictly omits legacy drums_pro_v1/v4/v5/v7/v8, TomCQTNetV8, DrumOnsetRefinerV10, and STRUM.
+    Applies per-class Temperature Scaling calibration before passing probabilities to DrumOnsetRefinerV11.
+    """
+    from drums_conformer_v11 import (
+        infer_drums_conformer_v11_probs,
+        resolve_drums_conformer_ckpt,
+    )
+    from drums_v4_model import compute_drums_v4_features
+    from v8_utils import compute_tom_cqt_3ch
+
+    drumsep_used = ds_parts is not None
+    ds_envs: dict[str, np.ndarray] | None = None
+
+    if ds_parts is None and use_drumsep:
+        try:
+            from pro_separator import (
+                separate_drum_parts_drumsep,
+                unload_separator_models,
+            )
+
+            if on_drumsep is not None:
+                on_drumsep()
+            ds_parts = separate_drum_parts_drumsep(drums_stereo, sr=SAMPLE_RATE, overlap=2)
+            unload_separator_models("drumsep")
+            drumsep_used = ds_parts is not None
+        except Exception as exc:
+            log.warning("V12 clean DrumSep fallback (continuing with mix-only 7-ch): %s", exc)
+            ds_parts = None
+            drumsep_used = False
+
+    f7 = compute_drums_v4_features(drums_stereo, ds_parts, sr=SAMPLE_RATE)
+    n_frames = int(f7.shape[1])
+    if n_frames == 0:
+        active_ths = [float(x) for x in (thresholds if thresholds is not None else V12_DRUM_THRESHOLDS)]
+        return np.zeros((0, NUM_CLASSES), dtype=np.float32), active_ths, drumsep_used, "v12_clean"
+
+    tom_cqt = compute_tom_cqt_3ch(ds_parts, n_frames, sr=SAMPLE_RATE)
+
+    if ds_parts is not None:
+        try:
+            from pro_separator import compute_drumsep_envelopes
+
+            ds_envs = compute_drumsep_envelopes(ds_parts, n_frames, sr=SAMPLE_RATE)
+        except Exception as exc:
+            log.warning("V12 clean DrumSep envelope extraction failed: %s", exc)
+            ds_envs = None
+
+    # Model 1: DrumsConformerV11 (V12-upgraded) with per-class Temperature Scaling BEFORE Stage 2
+    ckpt_to_use = conformer_ckpt
+    if conformer_model is None and ckpt_to_use is None:
+        ckpt_to_use = resolve_drums_conformer_ckpt(prefer_v12=True)
+        if ckpt_to_use is None:
+            raise FileNotFoundError(
+                "No DrumsConformer checkpoint found (expected drums_conformer_v12_best.pt or drums_conformer_v11_best.pt)"
+            )
+
+    probs = infer_drums_conformer_v11_probs(
+        f7,
+        tom_cqt,
+        ckpt_path=ckpt_to_use if ckpt_to_use is not None else Path(),
+        model=conformer_model,
+        device=device,
+        seg_frames=seg_frames,
+        overlap=overlap,
+        temperatures=temperatures,
+        apply_temperature=True,
+    )
+
+    temps_recorded: list[float] | None = None
+    if temperatures is not None:
+        temps_recorded = [float(x) for x in temperatures]
+    elif conformer_model is not None and hasattr(conformer_model, "class_temperatures"):
+        temps_recorded = [float(x) for x in conformer_model.class_temperatures.detach().cpu().tolist()]
+
+    # Model 2: DrumOnsetRefinerV11 (2-pass with song-relative TomCQT normalization)
+    refiner_v11_used = False
+    if drum_refiner_v11_sess is not None and n_frames >= 16:
+        try:
+            from drum_onset_refiner_v11 import refine_drum_probs_with_v11_refiner
+
+            if ds_envs is not None:
+                n_env = min(len(probs), *(len(ds_envs[k]) for k in V10_DS_ENV_ORDER if k in ds_envs))
+                ds_envs_arr = np.stack(
+                    [
+                        ds_envs[k][:n_env].astype(np.float32, copy=False)
+                        if k in ds_envs
+                        else np.zeros(n_env, dtype=np.float32)
+                        for k in V10_DS_ENV_ORDER
+                    ],
+                    axis=0,
+                )
+            else:
+                n_env = len(probs)
+                ds_envs_arr = np.zeros((len(V10_DS_ENV_ORDER), n_env), dtype=np.float32)
+
+            if n_env >= 16:
+                probs = refine_drum_probs_with_v11_refiner(
+                    probs[:n_env],
+                    f7[:, :n_env, :],
+                    tom_cqt[:, :n_env, :],
+                    ds_envs_arr,
+                    drum_refiner_v11_sess,
+                    class_weights=tuple(float(w) for w in refiner_weights),
+                    cand_min_prob=0.18,
+                    two_pass=True,
+                    fps=FPS,
+                    device=device or "cpu",
+                )
+                refiner_v11_used = True
+        except Exception as exc:
+            log.warning("V12 clean DrumOnsetRefinerV11 fallback: %s", exc)
+            refiner_v11_used = False
+
+    active_thresholds = [float(x) for x in (thresholds if thresholds is not None else V12_DRUM_THRESHOLDS)]
+    if extras_out is not None:
+        extras_out["ds_envs"] = ds_envs
+        extras_out["v12_clean"] = True
+        extras_out["conformer_v12_used"] = True
+        extras_out["conformer_v11_used"] = True
+        extras_out["refiner_v11_used"] = refiner_v11_used
+        extras_out["strum_used"] = False
+        extras_out["tom_cqt_used"] = False
+        extras_out["refiner_v10_used"] = False
+        extras_out["legacy_models_used"] = []
+        if temps_recorded is not None:
+            extras_out["temperatures"] = temps_recorded
+
+    return probs.astype(np.float32, copy=False), active_thresholds, drumsep_used, "v12_clean"
+
+
 def infer_pro_drums_probs(
     drums_stereo: np.ndarray,
-    sess: ort.InferenceSession,
-    meta: dict,
+    sess: ort.InferenceSession | None = None,
+    meta: dict | None = None,
     drums_v4_sess: ort.InferenceSession | None = None,
     drums_v4_meta: dict | None = None,
     drums_v5_sess: ort.InferenceSession | None = None,
@@ -169,8 +328,34 @@ def infer_pro_drums_probs(
     drums_mode: str = "v11_ens",
     on_drumsep: Callable[[], None] | None = None,
     extras_out: dict | None = None,
+    *,
+    conformer_model=None,
+    conformer_ckpt: Path | None = None,
+    v12_temperatures: Sequence[float] | np.ndarray | None = None,
+    ds_parts_override: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, list[float], bool, str]:
-    """Shared Pro Drums inference: v1..v8 + V11 DrumsConformerV11 (46M 10-ch) + STRUM + TomCQTNetV8 + RefinerV10/V11."""
+    """Shared Pro Drums inference.
+
+    - `v12_clean`: Pruned 2-model pipeline (DrumsConformerV11/V12 + DrumOnsetRefinerV11 2-pass only).
+    - `v11_ens` / legacy modes: Backward-compatible multi-model ensemble.
+    """
+    if drums_mode == "v12_clean":
+        return infer_pro_drums_v12_clean(
+            drums_stereo,
+            drum_refiner_v11_sess=drum_refiner_v11_sess,
+            conformer_model=conformer_model,
+            conformer_ckpt=conformer_ckpt,
+            temperatures=v12_temperatures,
+            use_drumsep=use_drumsep,
+            ds_parts=ds_parts_override,
+            device=strum_device,
+            on_drumsep=on_drumsep,
+            extras_out=extras_out,
+        )
+
+    if sess is None or meta is None:
+        raise ValueError(f"Legacy drums_mode={drums_mode!r} requires base ONNX sess and meta")
+
     drums_mono = drums_stereo.mean(axis=0).astype(np.float32)
     probs = predict_drums_onnx(drums_mono, sess)
     active_thresholds = [float(x) for x in meta["thresholds"]]
@@ -441,11 +626,27 @@ def _viterbi_cymbal_hits(
     hh_silence_gate: float = 0.0,
     ride_silence_gate: float = 0.0,
     fps: float = FPS,
+    bpm: float | None = None,
+    use_dynamic_gap: bool = True,
 ) -> list[dict]:
     """Disambiguate hihat (lane 2) vs ride (lane 3) via 2-state groove Viterbi & strict mutual exclusion."""
     n_frames = len(probs)
-    hh_times = pick_peaks(probs[:, 2], eff_thresholds[2], MIN_GAP_FRAMES[2], fps=fps)
-    rr_times = pick_peaks(probs[:, 4], eff_thresholds[4], MIN_GAP_FRAMES[4], fps=fps)
+    hh_times = pick_peaks(
+        probs[:, 2],
+        eff_thresholds[2],
+        MIN_GAP_FRAMES[2],
+        fps=fps,
+        bpm=bpm,
+        dynamic_suppression=use_dynamic_gap,
+    )
+    rr_times = pick_peaks(
+        probs[:, 4],
+        eff_thresholds[4],
+        MIN_GAP_FRAMES[4],
+        fps=fps,
+        bpm=bpm,
+        dynamic_suppression=use_dynamic_gap,
+    )
 
     # Merge nearby cymbal candidates within +-30 ms around peak max(p_hh, p_ride)
     raw_cands: list[tuple[float, float]] = []
@@ -554,8 +755,10 @@ def probs_to_hits(
     hh_silence_gate: float = 0.0,
     ride_silence_gate: float = 0.0,
     kick_companion_rescue: bool = False,
+    bpm: float | None = None,
+    use_dynamic_gap: bool = True,
 ) -> list[dict]:
-    """Convert (T, 8) probabilities to clean Pro Drums hit list with gated Tom Fill Boost & groove smoothing."""
+    """Convert (T, 8) probabilities to clean Pro Drums hit list with BPM/density-adaptive NMS & groove smoothing."""
     sens_offset = [0.08, 0.04, 0.0, -0.05][max(0, min(3, int(sensitivity)))]
     n_frames = len(probs)
     eff_thresholds = [
@@ -568,7 +771,14 @@ def probs_to_hits(
     pad_fill = int(round(0.28 * fps))
     for c_idx in (3, 5, 7):
         anchor_th = min(0.90, eff_thresholds[c_idx] + 0.05)
-        anchors = pick_peaks(probs[:, c_idx], anchor_th, MIN_GAP_FRAMES[c_idx], fps=fps)
+        anchors = pick_peaks(
+            probs[:, c_idx],
+            anchor_th,
+            MIN_GAP_FRAMES[c_idx],
+            fps=fps,
+            bpm=bpm,
+            dynamic_suppression=use_dynamic_gap,
+        )
         for t in anchors:
             f = int(round(t * fps))
             fill_mask[max(0, f - pad_fill) : min(n_frames, f + pad_fill + 1)] = True
@@ -587,6 +797,8 @@ def probs_to_hits(
                 hh_silence_gate=hh_silence_gate,
                 ride_silence_gate=ride_silence_gate,
                 fps=fps,
+                bpm=bpm,
+                use_dynamic_gap=use_dynamic_gap,
             )
         )
 
@@ -602,7 +814,14 @@ def probs_to_hits(
             fill_th = th
         pick_th = fill_th if c_idx in (3, 5, 7) else th
 
-        times = pick_peaks(probs[:, c_idx], pick_th, MIN_GAP_FRAMES[c_idx], fps=fps)
+        times = pick_peaks(
+            probs[:, c_idx],
+            pick_th,
+            MIN_GAP_FRAMES[c_idx],
+            fps=fps,
+            bpm=bpm,
+            dynamic_suppression=use_dynamic_gap,
+        )
         lane, is_cymbal = CLASS_TO_CH[c_idx]
         for t in times:
             f = min(n_frames - 1, max(0, int(round(t * fps)))) if n_frames else 0
@@ -640,17 +859,24 @@ def probs_to_hits(
 
     raw_hits.sort(key=lambda h: (h["t"], -h["conf"]))
 
-    # Resolve cymbal vs tom (or rapid duplicate) on the same lane within +-25 ms
+    # Resolve cymbal vs tom (within +-20..25ms) while preserving fast 20ms same-class hits (blast beats / double bass)
+    cross_cym_conflict_sec = 0.020 if (bpm is not None and bpm >= 165.0) else 0.025
+    max_scan_sec = max(cross_cym_conflict_sec, max(MIN_GAP_FRAMES) / float(fps))
     resolved: list[dict] = []
     for h in raw_hits:
+        h_ci = _CH_TO_CLASS.get((int(h["lane"]), bool(h["cymbal"])), 0)
+        same_cls_conflict_sec = max(0.012, (MIN_GAP_FRAMES[h_ci] - 0.5) / float(fps))
         conflict_idx = None
         for idx in range(len(resolved) - 1, -1, -1):
             prev = resolved[idx]
-            if h["t"] - prev["t"] > 0.025:
+            dt = h["t"] - prev["t"]
+            if dt > max_scan_sec:
                 break
             if prev["lane"] == h["lane"]:
-                conflict_idx = idx
-                break
+                limit = same_cls_conflict_sec if (prev["cymbal"] == h["cymbal"]) else cross_cym_conflict_sec
+                if dt <= limit:
+                    conflict_idx = idx
+                    break
         if conflict_idx is None:
             resolved.append(h)
         elif h["conf"] > resolved[conflict_idx]["conf"]:

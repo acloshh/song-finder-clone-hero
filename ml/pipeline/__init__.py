@@ -45,6 +45,9 @@ from pipeline.drums_pipeline import (
     V11_DRUM_W_P3,
     V11_DRUM_W_V14,
     V11_DRUM_W_V8,
+    V12_DRUM_DECODER_CFG,
+    V12_DRUM_REF11_WEIGHTS,
+    V12_DRUM_THRESHOLDS,
     _apply_section_drum_dynamics,
     _viterbi_cymbal_hits,
     blend_drums_v1_v4_v5_surgical,
@@ -53,6 +56,7 @@ from pipeline.drums_pipeline import (
     compute_toms_spectral_centroid,
     hits_to_class_times,
     infer_pro_drums_probs,
+    infer_pro_drums_v12_clean,
     probs_to_hits,
     quantize_drum_hits,
 )

@@ -442,18 +442,22 @@ def process_audio_to_sng(
             on_drumsep=lambda: say(
                 "inferring",
                 60,
-                "Refinando batería por pieza con DrumSep + Conformer V11 (46M) + STRUM + Refiner V10/V11..."
-                if drums_mode == "v11_ens"
+                "Refinando batería por pieza con DrumSep + Pro Drums V12 Clean (Conformer V12 + Refiner V11 2-Pass)..."
+                if drums_mode == "v12_clean"
                 else (
-                    "Refinando batería por pieza con DrumSep + STRUM + TomCQT + Refiner V10..."
-                    if drums_mode == "v10_ens"
+                    "Refinando batería por pieza con DrumSep + Conformer V11 (46M) + STRUM + Refiner V10/V11..."
+                    if drums_mode == "v11_ens"
                     else (
-                        "Refinando batería por pieza con MDX23C-DrumSep + V8 + TomCQT..."
-                        if drums_mode == "v8_ens"
+                        "Refinando batería por pieza con DrumSep + STRUM + TomCQT + Refiner V10..."
+                        if drums_mode == "v10_ens"
                         else (
-                            "Refinando batería por pieza con MDX23C-DrumSep + V7..."
-                            if drums_mode == "v7_ens"
-                            else "Refinando batería por pieza con MDX23C-DrumSep..."
+                            "Refinando batería por pieza con MDX23C-DrumSep + V8 + TomCQT..."
+                            if drums_mode == "v8_ens"
+                            else (
+                                "Refinando batería por pieza con MDX23C-DrumSep + V7..."
+                                if drums_mode == "v7_ens"
+                                else "Refinando batería por pieza con MDX23C-DrumSep..."
+                            )
                         )
                     )
                 ),
@@ -551,16 +555,18 @@ def process_audio_to_sng(
 
     if want_drums and sections_ev:
         probs = _apply_section_drum_dynamics(probs, sections_ev, beats, downbeat_p, fps=FPS)
-    if active_drums_mode in ("v7_ens", "v8_ens", "v10_ens", "v11_ens"):
+    if active_drums_mode in ("v7_ens", "v8_ens", "v10_ens", "v11_ens", "v12_clean"):
         hits = probs_to_hits(
             probs,
             active_drum_thresholds,
             sensitivity=sensitivity,
             drumsep_envs=drum_extras.get("ds_envs"),
+            bpm=bpm,
+            use_dynamic_gap=True,
             **V7_DRUM_DECODER_CFG,
         )
     else:
-        hits = probs_to_hits(probs, active_drum_thresholds, sensitivity=sensitivity)
+        hits = probs_to_hits(probs, active_drum_thresholds, sensitivity=sensitivity, bpm=bpm, use_dynamic_gap=True)
     drum_notes = quantize_drum_hits(hits, to_tick, res=RES, to_sec=to_sec) if want_drums else []
 
     bp_notes = None
@@ -1127,6 +1133,11 @@ def process_audio_to_sng(
     refiner_v11_used = bool(drum_extras.get("refiner_v11_used", False))
     conformer_v11_used = bool(drum_extras.get("conformer_v11_used", False))
     _d_tags = {
+        "v12_clean": (
+            "Pro Drums V12 Clean (ConformerV12+RefinerV11 2-Pass) + DrumSep"
+            if refiner_v11_used
+            else "Pro Drums V12 Clean (ConformerV12) + DrumSep"
+        ),
         "v11_ens": "Pro Drums V11 (Conformer46M+STRUM+V8+TomCQT+RefinerV10/V11) + DrumSep",
         "v10_ens": (
             "Pro Drums V10 (V8+STRUM+TomCQT+RefinerV10) + DrumSep"
