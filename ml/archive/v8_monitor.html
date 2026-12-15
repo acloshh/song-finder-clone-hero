@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CH Buscador IA V8 — Monitor en Vivo (ROCm)</title>
+<style>
+  :root {
+    --bg: #09080c; --card: #141219; --line: #2c2736;
+    --text: #f3eff8; --muted: #a39bb0; --dim: #6c6478;
+    --a1: #ff4b1f; --a2: #ff9068; --a3: #ffd166;
+    --ok: #3be089; --run: #52d1ff; --err: #ff4f64; --purp: #b07cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; color: var(--text); font: 15px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: radial-gradient(900px 420px at 50% -120px, rgba(82, 209, 255, .16), transparent 70%),
+                radial-gradient(700px 320px at 85% 0%, rgba(255, 75, 31, .14), transparent 70%), var(--bg);
+    min-height: 100vh; padding: 22px 16px 48px;
+  }
+  main { max-width: 1100px; margin: 0 auto; display: grid; gap: 16px; }
+  .head { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+  h1 { margin: 0; font-size: 25px; letter-spacing: .3px; color: var(--a3); }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 999px;
+    font-weight: 700; font-size: 13px; border: 1px solid var(--line); background: #1a1722;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--run); box-shadow: 0 0 12px var(--run); animation: pulse 1.2s infinite; }
+  .badge.done .dot { background: var(--ok); box-shadow: 0 0 12px var(--ok); animation: none; }
+  .badge.error .dot { background: var(--err); box-shadow: 0 0 12px var(--err); animation: none; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+
+  .card {
+    background: linear-gradient(180deg, rgba(26,23,34,.95), rgba(16,14,21,.96));
+    border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px;
+    box-shadow: 0 10px 28px rgba(0,0,0,.45);
+  }
+  .card h2 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase; letter-spacing: 1px; color: var(--a3); }
+
+  .prog-row { display: grid; gap: 6px; margin-bottom: 12px; }
+  .prog-row:last-child { margin-bottom: 0; }
+  .prog-top { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; }
+  .prog-top b { color: #fff; font-variant-numeric: tabular-nums; }
+  .bar { height: 14px; border-radius: 999px; background: #0b0910; border: 1px solid var(--line); overflow: hidden; }
+  .bar > i {
+    display: block; height: 100%; width: 0%; transition: width .4s ease;
+    background: linear-gradient(90deg, var(--a1), var(--a2), var(--a3));
+  }
+  .bar.blue > i { background: linear-gradient(90deg, #2563eb, var(--run)); }
+
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+  .tile { background: #0e0c13; border: 1px solid var(--line); border-radius: 9px; padding: 12px 14px; }
+  .tile b { display: block; font-size: 22px; line-height: 1.15; color: var(--a3); font-variant-numeric: tabular-nums; }
+  .tile span { display: block; margin-top: 4px; font-size: 12px; color: var(--muted); }
+
+  .phases { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
+  .phase-box { background: #0e0c13; border: 1px solid var(--line); border-radius: 9px; padding: 12px 14px; display: grid; gap: 8px; }
+  .phase-box.running { border-color: var(--run); box-shadow: 0 0 14px rgba(82, 209, 255, .15); }
+  .phase-box.done { border-color: rgba(59, 224, 137, .55); }
+  .phase-box.error { border-color: var(--err); }
+  .phase-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #1f1b29; color: var(--muted); white-space: nowrap; }
+  .phase-box.running .pill { background: rgba(82, 209, 255, .18); color: var(--run); }
+  .phase-box.done .pill { background: rgba(59, 224, 137, .18); color: var(--ok); }
+  .phase-box.error .pill { background: rgba(255, 79, 100, .2); color: var(--err); }
+  .phase-detail { font-size: 12px; color: var(--muted); min-height: 32px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid #252130; }
+  th { color: var(--muted); font-weight: 600; }
+  tr.hl td { background: rgba(59, 224, 137, .09); font-weight: 600; }
+
+  .logbox {
+    max-height: 260px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px; background: #0a090e; border: 1px solid #24202e; border-radius: 8px; padding: 10px 12px;
+    display: grid; gap: 4px;
+  }
+  .log-row { color: #dad3e6; }
+  .log-row span { color: var(--run); margin-right: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="head">
+    <div>
+      <h1>CH Buscador IA V8 — Progreso en Vivo</h1>
+      <div class="sub" id="metaLine">Conectando con ml/checkpoints/v8_status.json...</div>
+    </div>
+    <div class="badge" id="stateBadge"><span class="dot"></span><span id="stateText">Conectando...</span></div>
+  </div>
+
+  <div class="card">
+    <div class="prog-row">
+      <div class="prog-top"><span>Progreso global V8 (4 fases)</span><b id="ovPct">0.0%</b></div>
+      <div class="bar"><i id="ovBar"></i></div>
+    </div>
+    <div class="prog-row">
+      <div class="prog-top"><span id="subLabel">Inicializando...</span><b id="subPct">0.0%</b></div>
+      <div class="bar blue"><i id="subBar"></i></div>
+    </div>
+  </div>
+
+  <div class="tiles">
+    <div class="tile"><b id="itemVal">0 / 0</b><span>Progreso de etapa actual</span></div>
+    <div class="tile"><b id="etaVal">--:--</b><span>ETA etapa actual</span></div>
+    <div class="tile"><b id="elapsedVal">00:00</b><span>Tiempo total transcurrido</span></div>
+    <div class="tile"><b id="gpuVal">--%</b><span>Uso GPU RX 6600</span></div>
+    <div class="tile"><b id="vramVal">-- MB</b><span>VRAM usada</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Las 4 Fases de V8</h2>
+    <div class="phases" id="phasesGrid"></div>
+  </div>
+
+  <div class="card">
+    <h2>Benchmark Ciego Congelado (4 Slices) — V7 vs V8</h2>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Etapa</th>
+            <th>Drums Diverse</th>
+            <th>Drums Macro</th>
+            <th>Drums Micro</th>
+            <th>Floor Tom F1</th>
+            <th>Pleymo Toms (≤80)</th>
+            <th>Guitar Diverse</th>
+            <th>Guitar Legacy</th>
+          </tr>
+        </thead>
+        <tbody id="metricsBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Registro de hitos en vivo</h2>
+    <div class="logbox" id="logBox"></div>
+  </div>
+</main>
+<script>
+function fmtTime(sec) {
+  if (sec == null || !isFinite(sec) || sec < 0) return '--:--';
+  sec = Math.round(sec);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  const p = n => String(n).padStart(2, '0');
+  return h > 0 ? `${h}h ${p(m)}m ${p(s)}s` : `${p(m)}:${p(s)}`;
+}
+const ST_LABEL = { pending: 'Pendiente', running: 'En curso', done: 'Completa', error: 'Error' };
+const ROWS = [
+  ['V7 Producción (HTDemucs 6s)', 'v7_baseline'],
+  ['V8 Fase 1 (BS-Roformer + MelGuitar)', 'v8_phase1'],
+  ['V8 Fase 2 (+ YourMT3+)', 'v8_phase2'],
+  ['V8 Final (+ CQT Toms + Real-Mix)', 'v8_final'],
+];
+function f4(v) { return (typeof v === 'number' && isFinite(v)) ? v.toFixed(4) : '—'; }
+
+async function poll() {
+  try {
+    const r = await fetch('/ml/checkpoints/v8_status.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) return;
+    const d = await r.json();
+
+    const badge = document.getElementById('stateBadge');
+    badge.className = 'badge ' + (d.state || '');
+    document.getElementById('stateText').textContent =
+      d.state === 'done' ? 'V8 COMPLETADO' :
+      d.state === 'error' ? 'ERROR' :
+      `Fase ${d.current_phase || 0}/4 activa`;
+
+    document.getElementById('metaLine').textContent =
+      `${d.device || 'RX 6600 ROCm'} · Actualizado ${d.updated_at || '--:--:--'}`;
+
+    const ov = Math.max(0, Math.min(100, Number(d.overall_pct || 0)));
+    document.getElementById('ovPct').textContent = ov.toFixed(1) + '%';
+    document.getElementById('ovBar').style.width = ov.toFixed(1) + '%';
+
+    const curPhase = (d.phases || []).find(p => p.id === d.current_phase);
+    const sp = curPhase ? Number(curPhase.pct || 0) : 0;
+    document.getElementById('subLabel').textContent = d.substep || (curPhase ? curPhase.detail : 'En curso...');
+    document.getElementById('subPct').textContent = sp.toFixed(1) + '%';
+    document.getElementById('subBar').style.width = sp.toFixed(1) + '%';
+
+    document.getElementById('itemVal').textContent = d.item_total ? `${d.item_cur} / ${d.item_total}` : '—';
+    document.getElementById('etaVal').textContent = fmtTime(d.eta_sec);
+    document.getElementById('elapsedVal').textContent = fmtTime(d.elapsed_sec);
+
+    const g = d.gpu || {};
+    document.getElementById('gpuVal').textContent = g.gpu_busy_pct != null ? `${g.gpu_busy_pct}%` : '—';
+    document.getElementById('vramVal').textContent = g.vram_used_mb != null ? `${Math.round(g.vram_used_mb)} MB` : '—';
+
+    document.getElementById('phasesGrid').innerHTML = (d.phases || []).map(p => `
+      <div class="phase-box ${p.status}">
+        <div class="phase-top"><span>${p.name}</span><span class="pill">${ST_LABEL[p.status] || p.status}</span></div>
+        <div class="bar blue" style="height:8px"><i style="width:${Number(p.pct||0).toFixed(1)}%"></i></div>
+        <div class="phase-detail">${p.detail || ''} (${Number(p.pct||0).toFixed(0)}%)</div>
+      </div>
+    `).join('');
+
+    const mAll = d.metrics || {};
+    document.getElementById('metricsBody').innerHTML = ROWS.map(([lbl, key]) => {
+      const m = mAll[key];
+      if (!m) return `<tr><td style="color:var(--dim)">${lbl}</td><td colspan="7" style="color:var(--dim)">Pendiente...</td></tr>`;
+      return `<tr class="${key === 'v8_final' ? 'hl' : ''}">
+        <td>${lbl}</td>
+        <td>${f4(m.drums_diverse_total)}</td>
+        <td>${f4(m.drums_diverse_macro)}</td>
+        <td>${f4(m.drums_diverse_micro)}</td>
+        <td>${f4(m.drums_diverse_ft)}</td>
+        <td>${m.pleymo_toms != null ? m.pleymo_toms : '—'}</td>
+        <td>${f4(m.guitar_diverse_score)}</td>
+        <td>${f4(m.guitar_legacy_score)}</td>
+      </tr>`;
+    }).join('');
+
+    const logs = (d.logs || []).slice().reverse();
+    document.getElementById('logBox').innerHTML = logs.length
+      ? logs.map(l => `<div class="log-row"><span>[${l.t}]</span>${l.msg}</div>`).join('')
+      : '<div style="color:var(--dim)">Esperando eventos...</div>';
+  } catch {}
+}
+poll();
+setInterval(poll, 2000);
+</script>
+</body>
+</html>

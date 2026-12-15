@@ -1,3 +1,18 @@
 node_modules/
 *.sng
 *.sng.original
+
+# Python / ML workspace
+ml/.venv/
+ml/.venv_rocm/
+ml/data/
+ml/data_*/
+ml/checkpoints/
+ml/models/
+ml/__pycache__/
+**/__pycache__/
+*.pyc
+export_para_ia/
+*.tar
+*.tar.gz
+*.tar.zst

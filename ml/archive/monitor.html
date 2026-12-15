@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CH Buscador IA — Monitor de Entrenamiento</title>
+<style>
+  :root {
+    --bg: #0a090b; --card: #151318; --line: #2f2a35;
+    --text: #f3ede6; --muted: #a1978f; --dim: #6e6560;
+    --fire1: #ff3d00; --fire2: #ff8a00; --fire3: #ffd166;
+    --ok: #46e08a; --err: #ff4d4d; --cyan: #6ce5ff;
+    --kick: #ff8a1f; --snare: #ff4242; --yellow: #ffd21f; --blue: #3f8bff; --green: #2fd36b; --purple: #b45cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; color: var(--text); font: 15px/1.45 "Segoe UI", system-ui, sans-serif;
+    background: radial-gradient(1000px 420px at 50% -120px, rgba(255, 61, 0, .22), transparent 70%), var(--bg);
+    min-height: 100vh; padding: 24px 16px 48px;
+  }
+  main { max-width: 980px; margin: 0 auto; display: grid; gap: 16px; }
+  .head { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+  h1 { margin: 0; font-size: 26px; letter-spacing: .5px; color: var(--fire3); }
+  .sub { color: var(--muted); font-size: 13px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px;
+    font-weight: 700; font-size: 13px; border: 1px solid var(--line); background: #1c1820;
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--fire2); box-shadow: 0 0 10px var(--fire2); animation: pulse 1.2s infinite; }
+  .badge.done .dot { background: var(--ok); box-shadow: 0 0 10px var(--ok); animation: none; }
+  .badge.err .dot { background: var(--err); box-shadow: 0 0 10px var(--err); animation: none; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+
+  .card {
+    background: linear-gradient(180deg, rgba(28,24,32,.95), rgba(18,16,20,.95));
+    border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px;
+    box-shadow: 0 10px 28px rgba(0,0,0,.45);
+  }
+  .card h2 { margin: 0 0 12px; font-size: 16px; text-transform: uppercase; letter-spacing: 1px; color: var(--fire3); }
+
+  .prog-block { display: grid; gap: 12px; }
+  .prog-row { display: grid; gap: 6px; }
+  .prog-top { display: flex; justify-content: space-between; font-size: 14px; }
+  .prog-top b { color: #fff; font-variant-numeric: tabular-nums; }
+  .bar { height: 14px; border-radius: 999px; background: #0c0a0e; border: 1px solid var(--line); overflow: hidden; }
+  .bar > i {
+    display: block; height: 100%; width: 0%; transition: width .4s ease;
+    background: linear-gradient(90deg, var(--fire1), var(--fire2), var(--fire3));
+    box-shadow: 0 0 14px rgba(255, 138, 0, .55);
+  }
+  .bar.phase > i { background: linear-gradient(90deg, #1b88ff, var(--cyan)); box-shadow: 0 0 14px rgba(108, 229, 255, .45); }
+
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .tile { background: #0e0c10; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .tile b { display: block; font-size: 24px; line-height: 1.1; color: var(--fire3); font-variant-numeric: tabular-nums; }
+  .tile span { display: block; margin-top: 4px; font-size: 12px; color: var(--muted); }
+
+  .classes { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px 18px; }
+  .cls-row { display: grid; gap: 4px; }
+  .cls-top { display: flex; justify-content: space-between; font-size: 13px; }
+  .cls-top b { font-variant-numeric: tabular-nums; }
+  .cls-bar { height: 10px; border-radius: 999px; background: #0b0a0d; border: 1px solid #26222b; overflow: hidden; }
+  .cls-bar > i { display: block; height: 100%; width: 0%; transition: width .4s ease; background: var(--c, var(--fire2)); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid #25212a; }
+  th { color: var(--muted); font-weight: 600; }
+  tr.best td { background: rgba(70, 224, 138, .08); }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <div class="head">
+    <div>
+      <h1 id="pageTitle">🧠 CH Buscador IA — Monitor en vivo</h1>
+      <div class="sub" id="metaLine">Esperando estado de entrenamiento...</div>
+    </div>
+    <div class="badge" id="phaseBadge"><span class="dot"></span><span id="phaseText">Conectando...</span></div>
+  </div>
+
+  <div class="card prog-block">
+    <div class="prog-row">
+      <div class="prog-top"><span id="overallLabel">Progreso general</span><b id="overallPct">0.0%</b></div>
+      <div class="bar"><i id="overallBar"></i></div>
+    </div>
+    <div class="prog-row">
+      <div class="prog-top"><span id="phaseLabel">Inicializando...</span><b id="phasePct">0.0%</b></div>
+      <div class="bar phase"><i id="phaseBar"></i></div>
+    </div>
+  </div>
+
+  <div class="tiles">
+    <div class="tile"><b id="etaVal">--:--</b><span>Tiempo restante estimado</span></div>
+    <div class="tile"><b id="elapsedVal">00:00</b><span>Tiempo transcurrido</span></div>
+    <div class="tile"><b id="speedVal">--</b><span>Velocidad (batches/s)</span></div>
+    <div class="tile"><b id="lossVal">--</b><span>Loss actual</span></div>
+    <div class="tile"><b id="bestVal">--</b><span>Mejor Score (Val)</span></div>
+  </div>
+
+  <div class="card">
+    <h2 id="metricsTitle">Métricas de validación</h2>
+    <div class="classes" id="classBars"></div>
+  </div>
+
+  <div class="card hidden" id="uvrCard">
+    <h2 id="uvrTitle">Evaluación final: Stems oficiales vs. UVR HTDemucs</h2>
+    <table>
+      <thead><tr id="uvrHead"></tr></thead>
+      <tbody id="uvrBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Historial por época</h2>
+    <table>
+      <thead><tr id="histHead"></tr></thead>
+      <tbody id="histBody"><tr><td colspan="6" style="color:var(--dim)">Todavía no terminó la época 1...</td></tr></tbody>
+    </table>
+  </div>
+</main>
+<script>
+const DRUM_INFO = [
+  ['kick', 'Kick (Bombo)', 'var(--kick)'],
+  ['snare', 'Snare (Caja)', 'var(--snare)'],
+  ['hihat', 'Hi-Hat (Amarillo C)', 'var(--yellow)'],
+  ['tom1', 'Tom 1 (Amarillo)', 'var(--yellow)'],
+  ['ride', 'Ride (Azul C)', 'var(--blue)'],
+  ['tom2', 'Tom 2 (Azul)', 'var(--blue)'],
+  ['crash', 'Crash (Verde C)', 'var(--green)'],
+  ['floor_tom', 'Floor Tom (Verde)', 'var(--green)'],
+];
+const GUITAR_INFO = [
+  ['onset_f1', 'Onset F1 (±50ms)', 'var(--green)'],
+  ['onset_precision', 'Onset Precision', 'var(--cyan)'],
+  ['onset_recall', 'Onset Recall', 'var(--cyan)'],
+  ['chord_f1', 'Chord F1', 'var(--yellow)'],
+  ['sustain_f1', 'Sustain F1', 'var(--purple)'],
+  ['dir_acc', 'Contour Direction Acc', 'var(--kick)'],
+  ['fret_jaccard', 'Fret Overlap (Jaccard)', 'var(--blue)'],
+  ['fret_exact', 'Fret Exact Match', 'var(--snare)'],
+];
+
+function fmtTime(sec) {
+  if (sec == null || !isFinite(sec) || sec < 0) return '--:--';
+  sec = Math.round(sec);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${h}h ${pad(m)}m ${pad(s)}s` : `${pad(m)}:${pad(s)}`;
+}
+
+function renderBars(mode, metrics) {
+  const box = document.getElementById('classBars');
+  if (mode === 'guitar') {
+    document.getElementById('metricsTitle').textContent = 'Métricas Guitarra IA (Validación)';
+    box.innerHTML = GUITAR_INFO.map(([key, label, col]) => {
+      const val = metrics && metrics[key] != null ? metrics[key] : null;
+      const pct = val != null ? (val * 100).toFixed(1) : '0.0';
+      return `<div class="cls-row"><div class="cls-top"><span>${label}</span><b>${val != null ? val.toFixed(3) : '--'}</b></div><div class="cls-bar"><i style="width:${pct}%;--c:${col}"></i></div></div>`;
+    }).join('');
+    return;
+  }
+  document.getElementById('metricsTitle').textContent = 'Precisión F1 por instrumento (Validación)';
+  const perClass = metrics && metrics.per_class ? metrics.per_class : null;
+  box.innerHTML = DRUM_INFO.map(([key, label, col]) => {
+    const f1 = perClass && perClass[key] ? perClass[key].f1 : null;
+    const pct = f1 != null ? (f1 * 100).toFixed(1) : '0.0';
+    return `<div class="cls-row"><div class="cls-top"><span>${label}</span><b>${f1 != null ? f1.toFixed(3) : '--'}</b></div><div class="cls-bar"><i style="width:${pct}%;--c:${col}"></i></div></div>`;
+  }).join('');
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/ml/checkpoints/train_status.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) return;
+    const d = await r.json();
+    const mode = d.mode === 'guitar' ? 'guitar' : 'drums';
+    document.getElementById('pageTitle').textContent = mode === 'guitar' ? '🎸 Guitarra IA — Monitor en vivo' : '🥁 Pro Drums IA — Monitor en vivo';
+
+    const badge = document.getElementById('phaseBadge');
+    badge.className = 'badge' + (d.phase === 'done' ? ' done' : d.phase === 'error' ? ' err' : '');
+    document.getElementById('phaseText').textContent = d.phase_badge || d.phase || 'Activo';
+    document.getElementById('metaLine').textContent = [d.device, d.run_name, d.updated_at].filter(Boolean).join(' · ');
+
+    const ov = Math.max(0, Math.min(100, Number(d.overall_pct || 0)));
+    const ph = Math.max(0, Math.min(100, Number(d.phase_pct || 0)));
+    document.getElementById('overallPct').textContent = ov.toFixed(1) + '%';
+    document.getElementById('overallBar').style.width = ov.toFixed(1) + '%';
+    document.getElementById('overallLabel').textContent = d.overall_label || 'Progreso general';
+    document.getElementById('phasePct').textContent = ph.toFixed(1) + '%';
+    document.getElementById('phaseBar').style.width = ph.toFixed(1) + '%';
+    document.getElementById('phaseLabel').textContent = d.phase_label || 'Procesando...';
+
+    document.getElementById('etaVal').textContent = fmtTime(d.eta_sec);
+    document.getElementById('elapsedVal').textContent = fmtTime(d.elapsed_sec);
+    document.getElementById('speedVal').textContent = d.steps_per_sec ? `${d.steps_per_sec.toFixed(2)} b/s` : '--';
+    document.getElementById('lossVal').textContent = d.train_loss != null ? Number(d.train_loss).toFixed(4) : '--';
+    document.getElementById('bestVal').textContent = d.best_score > 0 ? Number(d.best_score).toFixed(4) : '--';
+
+    const hist = d.history || [];
+    const latest = hist.length ? hist[hist.length - 1] : null;
+    renderBars(mode, latest ? latest.metrics : null);
+
+    if (mode === 'guitar') {
+      document.getElementById('histHead').innerHTML = '<th>Época</th><th>Duración</th><th>Loss</th><th>Onset F1</th><th>Chord F1</th><th>Dir Acc</th><th>Score</th>';
+    } else {
+      document.getElementById('histHead').innerHTML = '<th>Época</th><th>Duración</th><th>Loss</th><th>Macro F1</th><th>Micro F1</th><th>Score</th>';
+    }
+
+    if (hist.length) {
+      let bestEp = 0, bestSc = -1;
+      for (const h of hist) if (h.score > bestSc) { bestSc = h.score; bestEp = h.epoch; }
+      document.getElementById('histBody').innerHTML = hist.slice().reverse().map(h => mode === 'guitar'
+        ? `<tr class="${h.epoch === bestEp ? 'best' : ''}"><td>Época ${h.epoch}${h.epoch === bestEp ? ' ★' : ''}</td><td>${fmtTime(h.time_sec)}</td><td>${Number(h.train_loss).toFixed(4)}</td><td>${Number(h.metrics.onset_f1).toFixed(4)}</td><td>${Number(h.metrics.chord_f1).toFixed(4)}</td><td>${Number(h.metrics.dir_acc).toFixed(4)}</td><td><b>${Number(h.score).toFixed(4)}</b></td></tr>`
+        : `<tr class="${h.epoch === bestEp ? 'best' : ''}"><td>Época ${h.epoch}${h.epoch === bestEp ? ' ★' : ''}</td><td>${fmtTime(h.time_sec)}</td><td>${Number(h.train_loss).toFixed(4)}</td><td>${Number(h.metrics.macro_f1).toFixed(4)}</td><td>${Number(h.metrics.micro_f1).toFixed(4)}</td><td><b>${Number(h.score).toFixed(4)}</b></td></tr>`
+      ).join('');
+    }
+
+    if (mode === 'guitar' && d.guitar_uvr_comparison) {
+      const { rb, uvr } = d.guitar_uvr_comparison;
+      document.getElementById('uvrCard').classList.remove('hidden');
+      document.getElementById('uvrTitle').textContent = 'Evaluación final Guitarra: guitar.ogg oficial vs. htdemucs_6s';
+      document.getElementById('uvrHead').innerHTML = '<th>Métrica</th><th>RB guitar.ogg</th><th>UVR htdemucs_6s</th>';
+      document.getElementById('uvrBody').innerHTML = GUITAR_INFO.map(([k, lbl]) =>
+        `<tr><td>${lbl}</td><td>${Number(rb[k]).toFixed(4)}</td><td><b>${Number(uvr[k]).toFixed(4)}</b></td></tr>`
+      ).join('');
+    } else if (d.uvr_comparison) {
+      const { rb, uvr } = d.uvr_comparison;
+      document.getElementById('uvrCard').classList.remove('hidden');
+      document.getElementById('uvrTitle').textContent = 'Evaluación final: Stems oficiales vs. UVR HTDemucs';
+      document.getElementById('uvrHead').innerHTML = '<th>Clase</th><th>RB Stems F1</th><th>UVR HTDemucs F1</th><th>UVR Precision</th><th>UVR Recall</th>';
+      const rows = DRUM_INFO.map(([k, lbl]) => {
+        const r1 = rb.per_class[k], u1 = uvr.per_class[k];
+        return `<tr><td>${lbl}</td><td>${r1.f1.toFixed(4)}</td><td><b>${u1.f1.toFixed(4)}</b></td><td>${u1.precision.toFixed(4)}</td><td>${u1.recall.toFixed(4)}</td></tr>`;
+      });
+      rows.push(`<tr><td><b>MACRO F1</b></td><td><b>${rb.macro_f1.toFixed(4)}</b></td><td><b>${uvr.macro_f1.toFixed(4)}</b></td><td>-</td><td>-</td></tr>`);
+      rows.push(`<tr><td><b>MICRO F1</b></td><td><b>${rb.micro_f1.toFixed(4)}</b></td><td><b>${uvr.micro_f1.toFixed(4)}</b></td><td>${uvr.micro_precision.toFixed(4)}</td><td>${uvr.micro_recall.toFixed(4)}</td></tr>`);
+      document.getElementById('uvrBody').innerHTML = rows.join('');
+    } else {
+      document.getElementById('uvrCard').classList.add('hidden');
+    }
+  } catch {}
+}
+poll();
+setInterval(poll, 2000);
+</script>
+</body>
+</html>

@@ -1,0 +1,310 @@
+"""Guitar split-head blending, ONNX inference wrappers, and heuristic fallback."""
+from __future__ import annotations
+
+import logging
+from typing import Callable
+
+import librosa
+import numpy as np
+import onnxruntime as ort
+
+from config import FPS, HOP_LENGTH, SAMPLE_RATE
+from guitar_config import GUITAR_NUM_TARGETS
+from guitar_features import compute_guitar_mel
+from guitar_v2_features import compute_guitar_v2_features
+from guitar_v2_model import GUITAR_V2_NUM_OUTPUTS
+from pipeline.audio_io import RES
+
+log = logging.getLogger("pipeline.guitar")
+
+
+V7_GUITAR_HEAD_WEIGHTS = {
+    "onset": (0.25, 0.25, 0.50, 0.00),
+    "sustain": (0.00, 0.25, 0.35, 0.40),
+    "chord": (0.25, 0.25, 0.50, 0.00),
+    "state": (0.00, 0.00, 1.00, 0.00),
+    "delta": (0.00, 0.15, 0.35, 0.50),
+}
+V7_GUITAR_DECODER_CFG = {
+    "onset_th": 0.35,
+    "sustain_th": 0.48,
+    "onset_v1_weight": 0.50,
+    "dir1_weight": 0.55,
+    "w_pitch_dir": 0.65,
+    "w_pitch_anchor": 0.22,
+    "th_clust": 0.85,
+    "chord_bp_boost": 0.05,
+    "use_bp_primary_pitch": True,
+    "use_v7_sustain": True,
+    "sustain_off_delta": 0.08,
+    "local_pitch_blend": 0.12,
+    "use_mag_pitch_dir": True,
+}
+
+V8_YOURMT3_FUSE_WEIGHTS = (1.0, 0.35)
+# V9 Neural Bass v1 (verified +29.47 pts over DSP on 4-slice Blind: 75.74% vs 46.27%, onset_th calibrated on Dev)
+V9_BASS_ONSET_TH = 0.40
+# V10 Pro Drums Surgical Fusion + DrumOnsetRefinerV10 (verified Blind record: 78.46% Div / 87.45% Micro / 78.01% Leg / Pleymo=21)
+
+V10_FF2_ADD_V8_MIN = 0.15
+V10_FF2_TEMPERATURE = 0.95
+V10_FF2_TOP_P = 0.98
+# V11 Pro Drums Super-Ensemble (DrumsConformerV11 46M 10-ch + STRUM 42M + V8 + TomCQT + RefinerV10/V11)
+# Verified Frozen 4-Slice Blind: Micro 87.59% RECORD (+2.66 pts vs V7), Legacy 78.11% RECORD, Pleymo=19 RECORD, Tom1 64.5%, Ride 73.6%
+
+
+def blend_guitar_v7_split_heads(
+    p23: np.ndarray,
+    p4: np.ndarray,
+    p6: np.ndarray,
+    p7: np.ndarray | None = None,
+) -> np.ndarray:
+    """Blend 27-col Guitar split heads (v23, v4, v6, v7) using V7 Dev/Blind-verified per-head weights."""
+    n_all = min(len(p23), len(p4), len(p6))
+    if p7 is not None:
+        n_all = min(n_all, len(p7))
+    out27 = np.empty((n_all, 27), dtype=np.float32)
+
+    def _blend(w_tuple: tuple[float, float, float, float], sl: slice) -> np.ndarray:
+        w23, w4, w6 = float(w_tuple[0]), float(w_tuple[1]), float(w_tuple[2])
+        w7 = float(w_tuple[3]) if (p7 is not None) else 0.0
+        s = w23 + w4 + w6 + w7
+        if s <= 1e-6:
+            return p6[:n_all, sl].astype(np.float32)
+        acc = w23 * p23[:n_all, sl] + w4 * p4[:n_all, sl] + w6 * p6[:n_all, sl]
+        if p7 is not None and w7 != 0.0:
+            acc = acc + w7 * p7[:n_all, sl]
+        return (acc / s).astype(np.float32)
+
+    out27[:, 0:1] = _blend(V7_GUITAR_HEAD_WEIGHTS["onset"], slice(0, 1))
+    out27[:, 1:2] = _blend(V7_GUITAR_HEAD_WEIGHTS["sustain"], slice(1, 2))
+    out27[:, 2:5] = _blend(V7_GUITAR_HEAD_WEIGHTS["chord"], slice(2, 5))
+    out27[:, 5:20] = _blend(V7_GUITAR_HEAD_WEIGHTS["state"], slice(5, 20))
+    out27[:, 20:27] = _blend(V7_GUITAR_HEAD_WEIGHTS["delta"], slice(20, 27))
+    return out27
+
+
+
+
+def build_guitar_from_other_stem(
+    other_mono: np.ndarray,
+    to_tick: Callable[[float], float],
+    duration: float,
+    sensitivity: int = 2,
+    res: int = RES,
+) -> list[dict]:
+    """Generate Expert guitar notes from isolated HTDemucs 'other' stem (no drums/bass/vocals)."""
+    mono = np.asarray(other_mono, dtype=np.float32)
+    if len(mono) < SAMPLE_RATE:
+        return []
+
+    peak = float(np.max(np.abs(mono)))
+    if peak < 1e-4:
+        return []
+    mono = mono * (0.95 / peak)
+
+    onset_env = librosa.onset.onset_strength(
+        y=mono, sr=SAMPLE_RATE, hop_length=HOP_LENGTH, fmin=80.0, fmax=6000.0
+    )
+    if len(onset_env) < 10:
+        return []
+
+    delta = [0.28, 0.20, 0.14, 0.08][max(0, min(3, int(sensitivity)))]
+    onset_frames = librosa.onset.onset_detect(
+        onset_envelope=onset_env,
+        sr=SAMPLE_RATE,
+        hop_length=HOP_LENGTH,
+        backtrack=False,
+        pre_max=3,
+        post_max=3,
+        pre_avg=15,
+        post_avg=15,
+        delta=delta,
+        wait=7,
+    )
+    if len(onset_frames) == 0:
+        return []
+
+    # Quantize to 16ths or 8th triplets, keeping strongest per tick
+    step16 = res / 4.0
+    step3 = res / 3.0
+    by_tick: dict[int, dict] = {}
+    for f in onset_frames:
+        t = float(f) / FPS
+        if t >= duration:
+            continue
+        rt = max(0.0, float(to_tick(t)))
+        q16 = int(round(rt / step16) * step16)
+        q3 = int(round(rt / step3) * step3)
+        qt = q3 if (abs(rt - q3) < abs(rt - q16) - 6 and abs(rt - q16) > 10) else q16
+        strength = float(onset_env[min(len(onset_env) - 1, int(f))])
+        prev = by_tick.get(qt)
+        if prev is None or strength > prev["s"]:
+            by_tick[qt] = {"tick": qt, "t": t, "s": strength, "f": int(f)}
+
+    notes = [by_tick[k] for k in sorted(by_tick.keys())]
+    if not notes:
+        return []
+
+    # Cap density in 2-second windows while preferring on-beat accents
+    max_per_sec = [2.2, 3.0, 4.0, 5.5][max(0, min(3, int(sensitivity)))]
+    keep_win = max(1, int(round(max_per_sec * 2.0)))
+
+    def note_weight(n: dict) -> float:
+        beat_bonus = 1.0 if (n["tick"] % res == 0) else (0.5 if n["tick"] % (res // 2) == 0 else 0.0)
+        return n["s"] + beat_bonus
+
+    filtered = []
+    win_start = 0.0
+    bucket: list[dict] = []
+    for n in notes:
+        while n["t"] >= win_start + 2.0:
+            if len(bucket) > keep_win:
+                bucket.sort(key=note_weight, reverse=True)
+                bucket = sorted(bucket[:keep_win], key=lambda x: x["tick"])
+            filtered.extend(bucket)
+            bucket = []
+            win_start += 2.0
+        bucket.append(n)
+    if bucket:
+        if len(bucket) > keep_win:
+            bucket.sort(key=note_weight, reverse=True)
+            bucket = sorted(bucket[:keep_win], key=lambda x: x["tick"])
+        filtered.extend(bucket)
+    notes = filtered
+
+    # Pitch contour via YIN on isolated 'other' stem
+    f0 = librosa.yin(mono, fmin=75.0, fmax=1100.0, sr=SAMPLE_RATE, hop_length=HOP_LENGTH)
+    rms = librosa.feature.rms(y=mono, frame_length=2048, hop_length=HOP_LENGTH)[0]
+
+    strong_thresh = float(np.percentile([n["s"] for n in notes], 88)) if len(notes) > 8 else float("inf")
+    lane = 2
+    last_semi = None
+    edge_run = 0
+
+    for n in notes:
+        fi = min(len(f0) - 1, max(0, n["f"] + 2))
+        hz = float(f0[fi])
+        semi = 12.0 * np.log2(hz / 440.0) if 75.0 < hz < 1050.0 else None
+        if semi is None or last_semi is None:
+            if semi is None:
+                lane = (lane + 1) % 5
+        else:
+            ds = semi - last_semi
+            if abs(ds) >= 0.5:
+                step = min(2, max(1, int(round(abs(ds) / 2.5))))
+                lane += (1 if ds > 0 else -1) * step
+        if lane < 0 or lane > 4:
+            lane = max(0, min(4, lane))
+            edge_run += 1
+        else:
+            edge_run = 0
+        if edge_run > 3:
+            lane = 2
+            edge_run = 0
+        lanes = [lane]
+        if n["s"] >= strong_thresh and n["tick"] % res == 0:
+            lanes.append(lane + 2 if lane <= 2 else lane - 2)
+        n["lanes"] = sorted(lanes)
+        if semi is not None:
+            last_semi = semi
+
+    # Sustains where isolated 'other' RMS holds before a gap >= 1 beat
+    for i, n in enumerate(notes):
+        nxt = notes[i + 1] if i + 1 < len(notes) else None
+        gap = (nxt["tick"] if nxt else n["tick"] + 4 * res) - n["tick"]
+        n["len"] = 0
+        if gap < res:
+            continue
+        f0_idx = min(len(rms) - 1, n["f"])
+        f1_idx = min(len(rms) - 1, n["f"] + int(round(FPS * 0.35)))
+        e0 = float(rms[f0_idx])
+        e1 = float(rms[f1_idx])
+        if e0 > 1e-4 and e1 > 0.40 * e0:
+            n["len"] = max(0, int(((gap - 48) // 48) * 48))
+
+    return notes
+
+
+
+
+def predict_guitar_onnx(
+    guitar_mono: np.ndarray,
+    guitar_sess: ort.InferenceSession,
+    chunk_frames: int = 2000,
+    overlap: int = 128,
+) -> np.ndarray:
+    """Compute dual-channel Log-Mel and run overlap-windowed ONNX guitar inference -> (T, 11)."""
+    mono = np.asarray(guitar_mono, dtype=np.float32)
+    peak = float(np.max(np.abs(mono))) if len(mono) else 0.0
+    if peak > 1e-6:
+        mono = mono * (0.95 / peak)
+
+    mel = compute_guitar_mel(mono, sr=SAMPLE_RATE)
+    total_t = mel.shape[1]
+    if total_t == 0:
+        return np.zeros((0, GUITAR_NUM_TARGETS), dtype=np.float32)
+
+    out = np.zeros((total_t, GUITAR_NUM_TARGETS), dtype=np.float32)
+    stride = max(1, chunk_frames - 2 * overlap)
+    start = 0
+    while start < total_t:
+        end = min(total_t, start + chunk_frames)
+        win = mel[:, start:end, :]
+        pad_t = 0
+        if win.shape[1] < 64:
+            pad_t = 64 - win.shape[1]
+            win = np.pad(win, ((0, 0), (0, pad_t), (0, 0)), mode="edge")
+        probs = guitar_sess.run(["probs"], {"mel": win[None, :, :, :].astype(np.float32, copy=False)})[0][0]
+        if pad_t:
+            probs = probs[:-pad_t]
+
+        keep_lo = 0 if start == 0 else overlap
+        keep_hi = probs.shape[0] if end == total_t else probs.shape[0] - overlap
+        out[start + keep_lo : start + keep_hi] = probs[keep_lo:keep_hi]
+        if end == total_t:
+            break
+        start += stride
+    return out
+
+
+def predict_guitar_v2_onnx(
+    guitar_mono: np.ndarray,
+    guitar_sess: ort.InferenceSession,
+    chunk_frames: int = 2000,
+    overlap: int = 128,
+) -> np.ndarray:
+    """Compute 3-ch Guitar v2 features and run overlap-windowed ONNX inference -> (T, 27)."""
+    mono = np.asarray(guitar_mono, dtype=np.float32)
+    peak = float(np.max(np.abs(mono))) if len(mono) else 0.0
+    if peak > 1e-6:
+        mono = mono * (0.95 / peak)
+
+    feat = compute_guitar_v2_features(mono, sr=SAMPLE_RATE)
+    total_t = feat.shape[1]
+    if total_t == 0:
+        return np.zeros((0, GUITAR_V2_NUM_OUTPUTS), dtype=np.float32)
+
+    out = np.zeros((total_t, GUITAR_V2_NUM_OUTPUTS), dtype=np.float32)
+    stride = max(1, chunk_frames - 2 * overlap)
+    start = 0
+    while start < total_t:
+        end = min(total_t, start + chunk_frames)
+        win = feat[:, start:end, :]
+        pad_t = 0
+        if win.shape[1] < 64:
+            pad_t = 64 - win.shape[1]
+            win = np.pad(win, ((0, 0), (0, pad_t), (0, 0)), mode="edge")
+        probs = guitar_sess.run(["probs"], {"mel": win[None, :, :, :].astype(np.float32, copy=False)})[0][0]
+        if pad_t:
+            probs = probs[:-pad_t]
+
+        keep_lo = 0 if start == 0 else overlap
+        keep_hi = probs.shape[0] if end == total_t else probs.shape[0] - overlap
+        out[start + keep_lo : start + keep_hi] = probs[keep_lo:keep_hi]
+        if end == total_t:
+            break
+        start += stride
+    return out
+
+
