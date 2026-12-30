@@ -233,6 +233,7 @@ const I18N = (() => {
       err_ai_run: 'Error en el motor IA.',
       err_ai_result: 'No se pudo obtener el resultado del motor IA.',
       ai_processing: 'Procesando con IA…',
+      ai_waking: 'Despertando servidor IA en la nube…',
 
       ac_title: '🧪 Audio a Chart IA',
       ac_desc: 'Subí un MP3/OGG/WAV/FLAC y generá Guitarra, Pro Drums, Bajo y los 4 niveles <b>EMHX</b> listos para Clone Hero.',
@@ -610,6 +611,7 @@ const I18N = (() => {
       err_ai_run: 'AI engine processing failed.',
       err_ai_result: 'Could not download AI job result.',
       ai_processing: 'Processing with AI…',
+      ai_waking: 'Waking up cloud AI server…',
 
       ac_title: '🧪 Audio to AI Chart',
       ac_desc: 'Drop any MP3/OGG/WAV/FLAC to generate Guitar, Pro Drums, Bass, and full <b>EMHX</b> charts ready for Clone Hero.',

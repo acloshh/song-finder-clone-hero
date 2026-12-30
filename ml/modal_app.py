@@ -175,6 +175,8 @@ _MODAL_SECRETS = (
         "CHB_ALLOWED_ORIGIN_REGEX": r"^https://[a-z0-9-]+--ch-ai-studio-v12-web(?:\.[a-z0-9-]+)?\.modal\.run$",
         "CHB_QUOTA_FILE": "/vol/chb/quota_state.json",
         "CHB_KOFI_URL": "https://ko-fi.com/acloshh",
+        "TORCH_HOME": "/vol/chb/torch_cache",
+        "HF_HOME": "/vol/chb/hf_cache",
     },
 )
 @modal.concurrent(max_inputs=4)
@@ -187,6 +189,8 @@ def web():
         models_vol.reload()
     except Exception:
         pass
+    (vol_root / "torch_cache").mkdir(parents=True, exist_ok=True)
+    (vol_root / "hf_cache").mkdir(parents=True, exist_ok=True)
     _sync_models_to_volume(vol_root)
 
     # Link volume checkpoints & separator weights into /app/ml
@@ -202,4 +206,13 @@ def web():
     import server as chb_server
 
     chb_server._QUOTA.on_persist = models_vol.commit
+    # Pre-warm models into persistent TORCH_HOME once so subsequent cold starts skip 300 MB downloads
+    torch_hub_dir = vol_root / "torch_cache" / "hub" / "checkpoints"
+    had_cached = torch_hub_dir.is_dir() and any(torch_hub_dir.glob("*.ckpt")) and any(torch_hub_dir.glob("*.th"))
+    chb_server._ensure_models()
+    if not had_cached:
+        try:
+            models_vol.commit()
+        except Exception:
+            pass
     return chb_server.app

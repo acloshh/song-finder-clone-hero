@@ -471,6 +471,8 @@ def _active_drums_model_desc() -> str:
 
 
 def _active_guitar_model_desc() -> str | None:
+    if WINNING_GUITAR_ENSEMBLE == "v12_gen" and (_MODELS.get("guitar_v12_model") is not None or GUITAR_V12_CKPT_PATH.is_file()):
+        return "guitar_transformer_v12(grid_seq2seq+best_of_8+verifier)"
     guitar_ready = GUITAR_ONNX_PATH.is_file() and GUITAR_META_PATH.is_file()
     if not guitar_ready:
         return None
@@ -480,8 +482,6 @@ def _active_guitar_model_desc() -> str | None:
     v6_ok = GUITAR_V6_ONNX_PATH.is_file() and GUITAR_V6_META_PATH.is_file()
     v7_ok = GUITAR_V7_ONNX_PATH.is_file() and GUITAR_V7_META_PATH.is_file()
     v5_ok = GUITAR_V5_ENC_ONNX_PATH.is_file() and GUITAR_V5_DEC_ONNX_PATH.is_file()
-    if WINNING_GUITAR_ENSEMBLE == "v12_gen" and _MODELS.get("guitar_v12_model") is not None:
-        return "guitar_transformer_v12(grid_seq2seq+best_of_8+verifier)"
     if WINNING_GUITAR_ENSEMBLE == "v10_ens" and GUITAR_MODEL_NAME == GUITAR_MODEL_NAME_V3 and v7_ok and v6_ok and v5_ok and v4_ok and v2_ok and v1_ok:
         return "guitar_v1+v2+v3+v4+v6+v7+v5on+yourmt3+fretformer2(v10_ens)"
     if WINNING_GUITAR_ENSEMBLE in ("v8_ens", "v10_ens") and GUITAR_MODEL_NAME == GUITAR_MODEL_NAME_V3 and v7_ok and v6_ok and v5_ok and v4_ok and v2_ok and v1_ok:

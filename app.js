@@ -225,7 +225,7 @@ async function initAiStatus(explicitUrl = null) {
   } else {
     candidates.push({ base: LOCAL_API_URL, ms: 2500 });
     candidates.push({ base: 'http://localhost:8080', ms: 1800 });
-    if (DEFAULT_CLOUD_API_URL) candidates.push({ base: cleanApiUrl(DEFAULT_CLOUD_API_URL), ms: 5000 });
+    if (DEFAULT_CLOUD_API_URL) candidates.push({ base: cleanApiUrl(DEFAULT_CLOUD_API_URL), ms: 35000 });
   }
 
   let found = null, foundBase = '';
@@ -900,6 +900,12 @@ async function createFromAudio() {
   $('#acQuotaAlert')?.classList.add('hidden');
   const t0 = performance.now();
   try {
+    // If cloud/local backend wasn't awake yet when the page loaded, wake it now instead of silently falling back to browser heuristic
+    if ((!aiInfo || !aiInfo.ready) && (!$('#acUseAi') || $('#acUseAi').checked)) {
+      $('#acProgText').textContent = tr('ai_waking');
+      $('#acProgBar').style.width = '5%';
+      await initAiStatus().catch(() => null);
+    }
     const useAi = !!(aiInfo && aiInfo.ready && (!$('#acUseAi') || $('#acUseAi').checked));
     let r;
     if (useAi) {
