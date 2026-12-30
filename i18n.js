@@ -52,7 +52,7 @@ const I18N = (() => {
 
       tab_search: '🔍 Buscar',
       tab_audio: '🧪 Audio a Chart',
-      tab_drums: '🥁 Pro Drums & Bajo',
+      tab_drums: '🥁 + Drums/Bajo (Chart CH)',
       tab_packs: '📦 Packs',
       tab_top: '🔥 Top',
       tab_lib: '📁 Biblioteca',
@@ -429,7 +429,7 @@ const I18N = (() => {
 
       tab_search: '🔍 Search',
       tab_audio: '🧪 Audio to Chart',
-      tab_drums: '🥁 Drums & Bass',
+      tab_drums: '🥁 + Drums/Bass (CH Song)',
       tab_packs: '📦 Packs',
       tab_top: '🔥 Top',
       tab_lib: '📁 Library',
