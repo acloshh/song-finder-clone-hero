@@ -170,6 +170,7 @@ def export_clean_drum_refiner(
         "val_macro": float(ck.get("val_macro", 0.0)),
         "val_micro": float(ck.get("val_micro", 0.0)),
         "val_tom_f1": float(ck.get("val_tom_f1", 0.0)),
+        "val_thresholds": ck.get("val_thresholds"),
         "per_class": ck.get("per_class", {}),
         "epoch": int(ck.get("epoch", 0)),
         "exported_at": time.time(),

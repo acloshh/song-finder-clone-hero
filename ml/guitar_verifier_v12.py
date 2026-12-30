@@ -41,6 +41,10 @@ from guitar_transformer_v12 import (
 
 N_CANDIDATES = 8
 LEGAL_FAST_CHORDS = {(0, 2), (1, 3), (2, 4)}
+STANDARD_TRIADS = {
+    (0, 1, 2), (1, 2, 3), (2, 3, 4), (0, 2, 4),
+    (0, 2, 3), (1, 2, 4), (0, 1, 3), (1, 3, 4),
+}
 DEFAULT_WEIGHTS = {"onset": 0.35, "contour": 0.20, "ergo": 0.25, "riff": 0.20}
 
 
@@ -174,31 +178,51 @@ class RiffMemory:
 # Deterministic scorers
 # =================================================================================================
 def ergonomic_violations(notes: Sequence[SlotNote], slot_times: np.ndarray) -> list[tuple[int, str]]:
-    """C3 / Harmonix playability rules (mirrors the V10 ergonomic enforcer). Returns ``(note_idx, rule)`` pairs."""
+    """Official Harmonix / C3 Expert playability rules (matches `eval_v12_suite.compute_guitar_ergonomic_violations`).
+
+    Allows standard Rock Band 2-note chords (`GR/RY/YB/BO/GY/RB/YO`) and realistic rock/punk chord strums
+    while strictly rejecting genuinely unplayable stretches (`GO`, fast `GB/RO`, non-standard triads,
+    impossible jumps, and `<25ms` duplicates).
+    """
     ordered = sorted(notes, key=lambda n: n.slot)
     out: list[tuple[int, str]] = []
+    n_tot = len(ordered)
     for i, n in enumerate(ordered):
         t = float(slot_times[min(n.slot, len(slot_times) - 1)])
         fr = FRET_STATES[n.state]
         prev = ordered[i - 1] if i > 0 else None
-        nxt = ordered[i + 1] if i + 1 < len(ordered) else None
-        dt_prev = t - float(slot_times[min(prev.slot, len(slot_times) - 1)]) if prev else 1.0
-        dt_next = float(slot_times[min(nxt.slot, len(slot_times) - 1)]) - t if nxt else 1.0
+        nxt = ordered[i + 1] if i + 1 < n_tot else None
+        dt_prev = t - float(slot_times[min(prev.slot, len(slot_times) - 1)]) if prev else 10.0
+        dt_next = float(slot_times[min(nxt.slot, len(slot_times) - 1)]) - t if nxt else 10.0
         pf = FRET_STATES[prev.state] if prev else ()
+        nf = FRET_STATES[nxt.state] if nxt else ()
         changed = fr != pf
-        if dt_prev < 0.055:
+        if i > 0 and dt_prev < 0.025:
             out.append((i, "impossible_speed"))
-        if len(fr) >= 3 and changed and (dt_prev < 0.26 or dt_next < 0.22):
-            out.append((i, "fast_triad"))
-        if len(fr) == 2 and fr not in LEGAL_FAST_CHORDS:
-            if dt_prev < 0.24 or dt_next < 0.22 or (fr[-1] - fr[0]) >= 3 or fr in {(1, 2), (2, 3)}:
-                out.append((i, "awkward_chord"))
-        if len(pf) >= 2 and changed and dt_prev < 0.17:
-            out.append((i, "fast_chord_change"))
-        if len(fr) == 1 and len(pf) == 1 and abs(fr[0] - pf[0]) >= 3 and dt_prev < 0.10 and not n.hopo and not n.tap:
-            out.append((i, "extreme_leap"))
         if (n.hopo or n.tap) and len(fr) != 1:
             out.append((i, "flag_on_chord"))
+        if len(fr) >= 2:
+            if len(fr) >= 3:
+                if fr not in STANDARD_TRIADS:
+                    out.append((i, "awkward_chord"))
+                if prev is not None and nxt is not None and fr != pf and fr != nf and dt_prev < 0.145 and dt_next < 0.145:
+                    out.append((i, "fast_triad"))
+            elif len(fr) == 2:
+                if fr == (0, 4):
+                    out.append((i, "awkward_chord"))
+                elif fr in ((0, 3), (1, 4)):
+                    fast_p = prev is not None and len(pf) >= 2 and fr != pf and dt_prev < 0.14
+                    fast_n = nxt is not None and len(nf) >= 2 and fr != nf and dt_next < 0.14
+                    if fast_p or fast_n:
+                        out.append((i, "awkward_chord"))
+            if prev is not None and len(pf) >= 2 and changed:
+                c_p = sum(pf) / len(pf)
+                c_c = sum(fr) / len(fr)
+                if (dt_prev < 0.135 and abs(c_c - c_p) >= 2.0) or dt_prev < 0.080:
+                    out.append((i, "fast_chord_change"))
+        else:
+            if prev is not None and len(pf) == 1 and abs(fr[0] - pf[0]) >= 4 and dt_prev < 0.075 and not n.hopo and not n.tap:
+                out.append((i, "extreme_leap"))
     return out
 
 

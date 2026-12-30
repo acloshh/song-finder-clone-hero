@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CH Buscador IA · Monitor Plan V11 (Pro Drums Nivel Humano)</title>
+  <style>
+    :root { --bg:#0b0f17; --card:#131a26; --line:#243047; --txt:#e8eefc; --mut:#91a4c4; --acc:#38bdf8; --ok:#22c55e; --warn:#f59e0b; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--txt); padding:20px; }
+    .wrap { max-width:1100px; margin:0 auto; }
+    h1 { margin:0 0 6px; font-size:1.5rem; display:flex; align-items:center; gap:10px; }
+    .badge { font-size:.75rem; padding:3px 10px; border-radius:999px; background:#1e293b; color:var(--acc); border:1px solid var(--line); }
+    .badge.done { background:#052e16; color:#4ade80; border-color:#166534; }
+    .sub { color:var(--mut); margin-bottom:16px; font-size:.92rem; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-bottom:16px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+    .k { font-size:.75rem; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
+    .v { font-size:1.45rem; font-weight:700; margin-top:4px; }
+    .bar { height:10px; background:#0f172a; border-radius:999px; overflow:hidden; margin-top:8px; border:1px solid var(--line); }
+    .fill { height:100%; background:linear-gradient(90deg,#38bdf8,#22c55e); transition:width .4s ease; }
+    table { width:100%; border-collapse:collapse; font-size:.9rem; }
+    th,td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); }
+    th { color:var(--mut); font-weight:600; font-size:.78rem; text-transform:uppercase; }
+    .st { padding:2px 8px; border-radius:999px; font-size:.75rem; font-weight:600; }
+    .st.done { background:#052e16; color:#4ade80; }
+    .st.running { background:#0c4a6e; color:#38bdf8; }
+    .st.pending { background:#1e293b; color:#94a3b8; }
+    .logs { max-height:260px; overflow-y:auto; font-family:ui-monospace,monospace; font-size:.82rem; line-height:1.5; color:#cbd5e1; }
+    .logs div { padding:2px 0; border-bottom:1px dashed #1e293b; }
+    .ts { color:var(--acc); margin-right:8px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🥁 Plan V11 · Pro Drums Nivel Humano <span id="stateBadge" class="badge">RUNNING</span></h1>
+  <div id="substep" class="sub">Cargando estado en vivo...</div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="k">Progreso Global</div>
+      <div id="overallPct" class="v">0.0%</div>
+      <div class="bar"><div id="overallFill" class="fill" style="width:0%"></div></div>
+    </div>
+    <div class="card">
+      <div class="k">Tiempo Activo / ETA Total</div>
+      <div id="elapsed" class="v">0m 00s</div>
+      <div id="totalEta" class="sub" style="margin:6px 0 0;font-size:.82rem;color:#38bdf8;">Restante total: —</div>
+      <div id="updated" class="sub" style="margin:2px 0 0;font-size:.75rem">—</div>
+    </div>
+    <div class="card">
+      <div class="k">RX 6600 VRAM / GPU</div>
+      <div id="vram" class="v">—</div>
+      <div id="gpuMeta" class="sub" style="margin:6px 0 0;font-size:.78rem">—</div>
+    </div>
+    <div class="card">
+      <div class="k">Récord Pro Drums (Blind)</div>
+      <div id="bestScore" class="v">78.46%</div>
+      <div id="bestMicro" class="sub" style="margin:6px 0 0;font-size:.78rem">V10 Base: Micro 87.45% · Pleymo 21</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px;">
+    <div class="k" style="margin-bottom:8px;">Fases del Plan V11</div>
+    <table>
+      <thead><tr><th>Fase</th><th>Estado</th><th>Avance</th><th>Duración / ETA</th><th>Detalle</th></tr></thead>
+      <tbody id="phasesBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <div class="k" style="margin-bottom:8px;">Registro en vivo</div>
+    <div id="logs" class="logs"></div>
+  </div>
+</div>
+<script>
+const fmtDur = s => { s=Math.max(0,Math.floor(s||0)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=s%60; return h?`${h}h ${String(m).padStart(2,'0')}m ${String(sec).padStart(2,'0')}s`:`${m}m ${String(sec).padStart(2,'0')}s`; };
+async function refresh() {
+  try {
+    const r = await fetch('/ml/checkpoints/v11_status.json?t=' + Date.now());
+    if (!r.ok) return;
+    const d = await r.json();
+    const b = document.getElementById('stateBadge');
+    b.textContent = (d.global_state || 'running').toUpperCase();
+    b.className = 'badge ' + (d.global_state === 'done' ? 'done' : '');
+    document.getElementById('substep').textContent = d.substep || '';
+    document.getElementById('overallPct').textContent = (d.overall_pct || 0).toFixed(1) + '%';
+    document.getElementById('overallFill').style.width = Math.min(100, d.overall_pct || 0) + '%';
+    document.getElementById('elapsed').textContent = fmtDur(d.active_elapsed_sec);
+    document.getElementById('totalEta').textContent = d.global_state === 'done'
+      ? 'Plan completado al 100%'
+      : 'Restante total aprox: ~' + fmtDur(d.total_eta_sec || 0);
+    document.getElementById('updated').textContent = 'Actualizado ' + new Date((d.updated_at||0)*1000).toLocaleTimeString();
+    const g = d.gpu || {}, rm = d.ram || {};
+    document.getElementById('vram').textContent = g.vram_used_mb != null ? `${(g.vram_used_mb/1024).toFixed(2)} / ${(g.vram_total_mb/1024).toFixed(1)} GB` : '—';
+    document.getElementById('gpuMeta').textContent = `GPU ${g.gpu_busy_pct ?? '—'}% · ${g.temp_c ?? '—'}°C · RAM ${rm.ram_used_gb ?? '—'}/${rm.ram_total_gb ?? '—'} GB`;
+    const v11 = (d.metrics && d.metrics.v11_final) || {};
+    if (v11.drums_diverse_total) {
+      document.getElementById('bestScore').textContent = (v11.drums_diverse_total*100).toFixed(2) + '%';
+      document.getElementById('bestMicro').textContent = `V11 Micro ${(v11.drums_diverse_micro*100).toFixed(2)}% · Leg ${(v11.drums_legacy_total*100).toFixed(2)}% · Pleymo ${v11.pleymo_toms}`;
+    }
+    const tb = document.getElementById('phasesBody');
+    const fmtEta = p => {
+      if (p.status === 'done') return '<span style="color:#4ade80">Completada</span>';
+      if (p.status === 'running') return `<span style="color:#38bdf8">Resta ~${fmtDur(p.eta_sec ?? p.est_sec)}</span><div style="font-size:.72rem;color:#91a4c4">Total ~${fmtDur(p.est_sec)}</div>`;
+      return `<span style="color:#91a4c4">~${fmtDur(p.est_sec)}</span>`;
+    };
+    tb.innerHTML = (d.phases || []).map(p => `<tr><td>${p.name}</td><td><span class="st ${p.status}">${p.status}</span></td><td><b>${(p.pct||0).toFixed(1)}%</b></td><td>${fmtEta(p)}</td><td>${p.detail||''}</td></tr>`).join('');
+    const lg = document.getElementById('logs');
+    lg.innerHTML = (d.logs || []).slice().reverse().map(x => `<div><span class="ts">${x.ts}</span>${x.msg}</div>`).join('');
+  } catch(e) {}
+}
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>
+

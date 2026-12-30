@@ -10,9 +10,8 @@ import tempfile
 import numpy as np
 import onnxruntime as ort
 import torch
-from demucs.apply import apply_model
 
-from config import FPS, SAMPLE_RATE, UVR_FFMPEG
+from config import FPS, NUM_CLASSES, SAMPLE_RATE, UVR_FFMPEG
 from features import compute_log_mel
 
 log = logging.getLogger("pipeline.audio_io")
@@ -164,6 +163,8 @@ def separate_with_htdemucs(
     device: str = "cpu",
 ) -> dict[str, np.ndarray]:
     """Run HTDemucs separation returning {'drums', 'bass', 'other', 'vocals'} as (2, N) float32."""
+    from demucs.apply import apply_model
+
     wav_t = torch.from_numpy(np.ascontiguousarray(stereo_audio, dtype=np.float32)).unsqueeze(0)
     with torch.no_grad():
         sources = apply_model(

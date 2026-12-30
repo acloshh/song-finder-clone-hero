@@ -1,4 +1,5 @@
-"""Unified FastAPI server serving the CH Buscador web app + RoFormer/V11/V12 Pro Drums & Guitar AI API."""
+"""Unified FastAPI server serving CH AI Studio (by acloshh) + RoFormer/V11/V12 Pro Drums & Guitar AI API."""
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -9,13 +10,14 @@ import tempfile
 import threading
 import time
 import uuid
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 import numpy as np
 import onnxruntime as ort
+import shutil
 import uvicorn
-from demucs.pretrained import get_model
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 log = logging.getLogger("server")
@@ -28,6 +30,7 @@ if str(ML_DIR) not in sys.path:
 from chart_builder import (
     V7_DRUM_DECODER_CFG,
     decode_audio_bytes_ffmpeg,
+    get_drum_decoder_cfg,
     infer_pro_drums_probs,
     predict_drums_onnx,
     probs_to_hits,
@@ -110,6 +113,7 @@ BASS_V1_META_PATH = CHECKPOINTS_DIR / f"{BASS_MODEL_NAME_V1}_meta.json"
 
 _LOCK = threading.Lock()
 _MODELS = {
+    "initialized": False,
     "sess": None,
     "meta": None,
     "drums_v4_sess": None,
@@ -166,15 +170,19 @@ _JOBS_LOCK = threading.Lock()
 
 def _ensure_models() -> tuple:
     with _LOCK:
-        if _MODELS["sess"] is None:
+        if not _MODELS["initialized"]:
             apply_resource_limits(cpu_threads=4, vram_fraction=0.80, nice_delta=0)
-            if not ONNX_PATH.is_file() or not META_PATH.is_file():
-                raise RuntimeError(f"No se encontró el modelo entrenado en {ONNX_PATH}")
-            meta = json.loads(META_PATH.read_text(encoding="utf-8"))
             providers = get_ort_providers()
             torch_dev_str = get_torch_device_str()
             _, torch_dev_name = get_torch_device()
-            sess = make_safe_ort_session(ONNX_PATH, providers=providers)
+            if ONNX_PATH.is_file() and META_PATH.is_file():
+                meta = json.loads(META_PATH.read_text(encoding="utf-8"))
+                sess = make_safe_ort_session(ONNX_PATH, providers=providers)
+            elif WINNING_DRUMS_MODE == "v12_clean":
+                meta = {}
+                sess = None
+            else:
+                raise RuntimeError(f"No se encontró el modelo entrenado en {ONNX_PATH}")
 
             drums_v4_sess = None
             drums_v4_meta = None
@@ -303,6 +311,8 @@ def _ensure_models() -> tuple:
             if supports_complex_gpu() and studio_mode_ready:
                 sep_name = "BS-Roformer-SW 6s + Mel-Band Guitar (ROCm)" if mel_guitar_ready else "BS-Roformer-SW 6s (ROCm)"
             else:
+                from demucs.pretrained import get_model
+
                 try:
                     demucs_model = get_model("htdemucs_6s")
                     sep_name = "HTDemucs 6s (guitar + drums)"
@@ -358,6 +368,7 @@ def _ensure_models() -> tuple:
                     guitar_v12_model = None
 
             _MODELS.update(
+                initialized=True,
                 sess=sess,
                 meta=meta,
                 drums_v4_sess=drums_v4_sess,
@@ -397,7 +408,7 @@ def _ensure_models() -> tuple:
                 bass_v1_meta=bass_v1_meta,
                 demucs=demucs_model,
                 separator=sep_name,
-                providers=sess.get_providers(),
+                providers=sess.get_providers() if sess is not None else providers,
                 drumsep_ready=drumsep_ready,
                 vocal_cleaner_ready=vocal_cleaner_ready,
                 studio_mode_ready=studio_mode_ready,
@@ -508,7 +519,274 @@ def _set_job(job_id: str, **patch) -> None:
             _JOBS[job_id].update(patch)
 
 
-app = FastAPI(title="CH Buscador + Pro Drums & Guitar IA")
+KOFI_URL = os.environ.get("CHB_KOFI_URL", "https://ko-fi.com/acloshh")
+PUBLIC_QUOTA_ENABLED = os.environ.get("CHB_PUBLIC_QUOTA", "0").strip().lower() in ("1", "true", "yes", "on")
+DAILY_GLOBAL_LIMIT = max(1, int(os.environ.get("CHB_DAILY_GLOBAL_LIMIT", "35")))
+DAILY_IP_LIMIT = max(1, int(os.environ.get("CHB_DAILY_IP_LIMIT", "2")))
+QUOTA_STATE_FILE = os.environ.get("CHB_QUOTA_FILE", "").strip()
+TRUST_CF_HEADER = os.environ.get("CHB_TRUST_CF", "0").strip().lower() in ("1", "true", "yes", "on")
+PUBLIC_MAX_UPLOAD_BYTES = max(5, int(os.environ.get("CHB_PUBLIC_MAX_UPLOAD_MB", "40"))) * 1024 * 1024
+PUBLIC_MAX_BUNDLE_BYTES = max(10, int(os.environ.get("CHB_PUBLIC_MAX_BUNDLE_MB", "80"))) * 1024 * 1024
+PUBLIC_MAX_DURATION_SEC = max(60.0, float(os.environ.get("CHB_PUBLIC_MAX_DURATION_SEC", "540")))
+PUBLIC_MAX_ACTIVE_JOBS = max(1, int(os.environ.get("CHB_PUBLIC_MAX_ACTIVE_JOBS", "3")))
+ALLOWED_ORIGINS_LIST = [
+    o.strip().rstrip("/")
+    for o in os.environ.get("CHB_ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+]
+ALLOWED_ORIGIN_REGEX = os.environ.get("CHB_ALLOWED_ORIGIN_REGEX", "").strip()
+_ALLOWED_ORIGIN_RE = re.compile(ALLOWED_ORIGIN_REGEX) if ALLOWED_ORIGIN_REGEX else None
+
+
+class _DailyQuotaGuard:
+    """UTC daily quota guard with optional disk persistence (disabled locally; enabled on public cloud)."""
+
+    def __init__(self, enabled: bool, global_limit: int, ip_limit: int, state_path: str = "") -> None:
+        self.enabled = bool(enabled)
+        self.global_limit = int(global_limit)
+        self.ip_limit = int(ip_limit)
+        self.state_path = Path(state_path) if state_path else None
+        self.on_persist = None
+        self._lock = threading.RLock()
+        self._day = self._today_utc()
+        self._global_used = 0
+        self._ip_used: dict[str, int] = {}
+        self._load_locked()
+
+    @staticmethod
+    def _today_utc() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def _load_locked(self) -> None:
+        if not self.enabled or self.state_path is None or not self.state_path.is_file():
+            return
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("day") == self._today_utc():
+                self._day = str(data["day"])
+                self._global_used = max(0, int(data.get("global_used", 0)))
+                raw_ips = data.get("ip_used", {})
+                if isinstance(raw_ips, dict):
+                    self._ip_used = {str(k): max(0, int(v)) for k, v in raw_ips.items()}
+        except Exception as exc:
+            log.warning("Quota state load skipped (%s): %s", self.state_path, exc)
+
+    def _save_locked(self) -> None:
+        if not self.enabled or self.state_path is None:
+            return
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_suffix(".tmp")
+            payload = {"day": self._day, "global_used": self._global_used, "ip_used": self._ip_used}
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, self.state_path)
+            if callable(self.on_persist):
+                self.on_persist()
+        except Exception as exc:
+            log.warning("Quota state save warning (%s): %s", self.state_path, exc)
+
+    def _roll_day_locked(self) -> None:
+        today = self._today_utc()
+        if today != self._day:
+            self._day = today
+            self._global_used = 0
+            self._ip_used.clear()
+            self._save_locked()
+
+    def snapshot(self, client_ip: str) -> dict:
+        with self._lock:
+            self._roll_day_locked()
+            u_used = self._ip_used.get(client_ip, 0)
+            return {
+                "enabled": self.enabled,
+                "limit_user": self.ip_limit,
+                "used_user": u_used,
+                "remaining_user": max(0, self.ip_limit - u_used) if self.enabled else -1,
+                "limit_global": self.global_limit,
+                "used_global": self._global_used,
+                "remaining_global": max(0, self.global_limit - self._global_used) if self.enabled else -1,
+                "day_utc": self._day,
+                "kofi_url": KOFI_URL,
+            }
+
+    def acquire(self, client_ip: str) -> tuple[bool, str, dict]:
+        if not self.enabled:
+            return True, "", self.snapshot(client_ip)
+        with self._lock:
+            self._roll_day_locked()
+            u_used = self._ip_used.get(client_ip, 0)
+            if self._global_used >= self.global_limit:
+                snap = {
+                    "enabled": True,
+                    "limit_user": self.ip_limit,
+                    "used_user": u_used,
+                    "remaining_user": max(0, self.ip_limit - u_used),
+                    "limit_global": self.global_limit,
+                    "used_global": self._global_used,
+                    "remaining_global": 0,
+                    "day_utc": self._day,
+                    "kofi_url": KOFI_URL,
+                }
+                return (
+                    False,
+                    f"Se alcanzó el cupo gratuito comunitario de hoy ({self.global_limit}/{self.global_limit} canciones). "
+                    f"Volvé mañana (00:00 UTC), usá el Motor Local sin límites en tu PC o apoyá en {KOFI_URL} para sumar más GPU.",
+                    snap,
+                )
+            if u_used >= self.ip_limit:
+                snap = {
+                    "enabled": True,
+                    "limit_user": self.ip_limit,
+                    "used_user": u_used,
+                    "remaining_user": 0,
+                    "limit_global": self.global_limit,
+                    "used_global": self._global_used,
+                    "remaining_global": max(0, self.global_limit - self._global_used),
+                    "day_utc": self._day,
+                    "kofi_url": KOFI_URL,
+                }
+                return (
+                    False,
+                    f"Usaste tus {self.ip_limit}/{self.ip_limit} canciones gratuitas de hoy en la nube. "
+                    f"Podés volver mañana, correr el Motor Local sin límites en tu PC (pestaña Tutorial) o apoyar en {KOFI_URL}.",
+                    snap,
+                )
+            self._global_used += 1
+            self._ip_used[client_ip] = u_used + 1
+            self._save_locked()
+            return True, "", self.snapshot(client_ip)
+
+    def refund(self, client_ip: str) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            self._roll_day_locked()
+            if self._global_used > 0:
+                self._global_used -= 1
+            if self._ip_used.get(client_ip, 0) > 0:
+                self._ip_used[client_ip] -= 1
+            self._save_locked()
+
+
+_QUOTA = _DailyQuotaGuard(PUBLIC_QUOTA_ENABLED, DAILY_GLOBAL_LIMIT, DAILY_IP_LIMIT, state_path=QUOTA_STATE_FILE)
+
+
+def _client_ip(request: Request | None) -> str:
+    """Extract client IP resisting X-Forwarded-For / CF-Connecting-IP header spoofing."""
+    if request is None:
+        return "local"
+    if TRUST_CF_HEADER:
+        cf = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf:
+            return cf
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        # Take the RIGHTMOST entry appended by the trusted edge proxy (e.g., Modal),
+        # ignoring any fake leading IPs injected by the client.
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return (request.client.host if request.client else "") or "unknown"
+
+
+def _is_origin_allowed(origin: str) -> bool:
+    clean = origin.strip().rstrip("/")
+    if not clean:
+        return True
+    if not PUBLIC_QUOTA_ENABLED or (not ALLOWED_ORIGINS_LIST and _ALLOWED_ORIGIN_RE is None):
+        return True
+    if clean in ALLOWED_ORIGINS_LIST:
+        return True
+    if _ALLOWED_ORIGIN_RE is not None and _ALLOWED_ORIGIN_RE.match(clean):
+        return True
+    return False
+
+
+def _enforce_public_guards(request: Request | None) -> None:
+    """Enforce origin allowlist and max concurrent active jobs in public cloud mode."""
+    if not PUBLIC_QUOTA_ENABLED:
+        return
+    if request is not None:
+        origin = request.headers.get("origin") or ""
+        if origin and not _is_origin_allowed(origin):
+            raise HTTPException(
+                status_code=403,
+                detail="Origen no autorizado para usar el motor IA público de CH AI Studio.",
+            )
+    with _JOBS_LOCK:
+        active = sum(1 for j in _JOBS.values() if j.get("status") in ("queued", "running"))
+    if active >= PUBLIC_MAX_ACTIVE_JOBS:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "message": "El servidor gratuito está procesando otras canciones ahora mismo. Probá de nuevo en 1 minuto.",
+                "code": "SERVER_BUSY",
+            },
+        )
+
+
+async def _read_upload_capped(uf: UploadFile, max_bytes: int | None) -> bytes:
+    """Read an UploadFile incrementally so oversized uploads are rejected without exhausting RAM."""
+    if max_bytes is None:
+        return await uf.read()
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await uf.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            mb = max_bytes // (1024 * 1024)
+            raise HTTPException(
+                status_code=413,
+                detail=f"Archivo demasiado grande para el servidor gratuito (máximo {mb} MB). Para archivos más pesados usá el Motor Local.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _probe_audio_duration_sec(path: Path) -> float | None:
+    """Fast audio duration probe (soundfile first, ffprobe fallback) to reject hour-long mixes on public cloud."""
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(path))
+        if info.samplerate > 0 and info.frames > 0:
+            return float(info.frames) / float(info.samplerate)
+    except Exception:
+        pass
+    try:
+        import subprocess
+
+        ffprobe = shutil.which("ffprobe")
+        if ffprobe:
+            out = subprocess.check_output(
+                [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+                text=True,
+            ).strip()
+            val = float(out)
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    return None
+
+
+app = FastAPI(title="CH AI Studio (by acloshh) — Pro Drums & Guitar IA V12")
+_cors_origins = ALLOWED_ORIGINS_LIST if (PUBLIC_QUOTA_ENABLED and (ALLOWED_ORIGINS_LIST or ALLOWED_ORIGIN_REGEX)) else ["*"]
+_cors_regex = ALLOWED_ORIGIN_REGEX if (PUBLIC_QUOTA_ENABLED and ALLOWED_ORIGIN_REGEX) else None
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_origin_regex=_cors_regex,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=["X-CHB-Summary", "Content-Disposition"],
+)
 
 
 @app.on_event("startup")
@@ -530,19 +808,28 @@ def _startup_load() -> None:
 
 
 @app.get("/api/ai/status")
-def ai_status():
-    ready = ONNX_PATH.is_file() and META_PATH.is_file() and (
+def ai_status(request: Request):
+    v12_drums_ready = (CHECKPOINTS_DIR / "drums_conformer_v12_best.pt").is_file()
+    v12_guitar_ready = _MODELS.get("guitar_v12_model") is not None or GUITAR_V12_CKPT_PATH.is_file()
+    ready = (v12_drums_ready or (ONNX_PATH.is_file() and META_PATH.is_file())) and (
         UVR_HTDEMUCS_REPO.is_dir() or _MODELS["demucs"] is not None or _MODELS["studio_mode_ready"]
     )
-    guitar_ready = GUITAR_ONNX_PATH.is_file() and GUITAR_META_PATH.is_file()
+    guitar_ready = bool(v12_guitar_ready or (GUITAR_ONNX_PATH.is_file() and GUITAR_META_PATH.is_file()))
     guitar_model_desc = _active_guitar_model_desc()
     providers = _MODELS["providers"] or get_ort_providers()
     gpu_label = _MODELS.get("gpu_name") or get_torch_device()[1]
     if gpu_label == "CPU" and "DmlExecutionProvider" in providers:
         gpu_label = "AMD Radeon RX 6600 (DirectML)"
+    active_version = "V12" if (v12_drums_ready or v12_guitar_ready) else "V11"
     return {
         "ready": ready,
-        "version": "V11",
+        "version": active_version,
+        "drums_version": "V12" if v12_drums_ready else "V11",
+        "guitar_version": "V12" if v12_guitar_ready else "V10",
+        "mode": "cloud_quota" if _QUOTA.enabled else "local_unlimited",
+        "quota": _QUOTA.snapshot(_client_ip(request)),
+        "kofi_url": KOFI_URL,
+        "author": "acloshh",
         "model": _active_drums_model_desc(),
         "guitar_ready": guitar_ready,
         "guitar_model": guitar_model_desc,
@@ -575,6 +862,7 @@ def ai_status():
 
 @app.post("/api/ai/create")
 async def api_create(
+    request: Request,
     file: UploadFile = File(...),
     name: str = Form("Mi canción"),
     artist: str = Form("Desconocido"),
@@ -588,6 +876,11 @@ async def api_create(
     bpm: str = Form(""),
 ):
     _cleanup_old_jobs()
+    _enforce_public_guards(request)
+    ip = _client_ip(request)
+    ok_q, q_msg, q_snap = _QUOTA.acquire(ip)
+    if not ok_q:
+        raise HTTPException(status_code=429, detail={"message": q_msg, "code": "QUOTA_EXCEEDED", "quota": q_snap})
     bpm_override = None
     if bpm and bpm.strip():
         try:
@@ -596,8 +889,13 @@ async def api_create(
                 bpm_override = val
         except ValueError:
             pass
-    orig_bytes = await file.read()
+    try:
+        orig_bytes = await _read_upload_capped(file, PUBLIC_MAX_UPLOAD_BYTES if PUBLIC_QUOTA_ENABLED else None)
+    except HTTPException:
+        _QUOTA.refund(ip)
+        raise
     if len(orig_bytes) < 1024:
+        _QUOTA.refund(ip)
         raise HTTPException(status_code=400, detail="Archivo de audio vacío o inválido.")
 
     orig_name = file.filename or "audio.mp3"
@@ -606,6 +904,16 @@ async def api_create(
     os.close(fd)
     tmp_path = Path(tmp_name)
     tmp_path.write_bytes(orig_bytes)
+    if PUBLIC_QUOTA_ENABLED:
+        dur = _probe_audio_duration_sec(tmp_path)
+        if dur is not None and dur > PUBLIC_MAX_DURATION_SEC:
+            tmp_path.unlink(missing_ok=True)
+            _QUOTA.refund(ip)
+            max_min = int(round(PUBLIC_MAX_DURATION_SEC / 60.0))
+            raise HTTPException(
+                status_code=400,
+                detail=f"El audio dura {dur/60.0:.1f} min (máximo {max_min} min en el servidor gratuito). Para temas más largos usá el Motor Local.",
+            )
 
     job_id = uuid.uuid4().hex[:12]
     with _JOBS_LOCK:
@@ -694,6 +1002,7 @@ async def api_create(
                 result=sng_bytes,
             )
         except Exception as exc:
+            _QUOTA.refund(ip)
             _set_job(job_id, status="error", stage="error", message=str(exc), error=str(exc))
         finally:
             tmp_path.unlink(missing_ok=True)
@@ -704,14 +1013,25 @@ async def api_create(
 
 @app.post("/api/ai/drums")
 async def api_drums(
+    request: Request,
     file: UploadFile = File(...),
     sensitivity: int = Form(2),
 ):
     _cleanup_old_jobs()
-    sng_bytes = await file.read()
+    _enforce_public_guards(request)
+    ip = _client_ip(request)
+    ok_q, q_msg, q_snap = _QUOTA.acquire(ip)
+    if not ok_q:
+        raise HTTPException(status_code=429, detail={"message": q_msg, "code": "QUOTA_EXCEEDED", "quota": q_snap})
+    try:
+        sng_bytes = await _read_upload_capped(file, PUBLIC_MAX_BUNDLE_BYTES if PUBLIC_QUOTA_ENABLED else None)
+    except HTTPException:
+        _QUOTA.refund(ip)
+        raise
     try:
         sng = read_sng(sng_bytes)
     except Exception as exc:
+        _QUOTA.refund(ip)
         raise HTTPException(status_code=400, detail=f"No se pudo leer el archivo .sng: {exc}")
 
     audio_files = [
@@ -721,6 +1041,7 @@ async def api_drums(
         and not re.match(r"^(preview|crowd)\.", f["name"], re.IGNORECASE)
     ]
     if not audio_files:
+        _QUOTA.refund(ip)
         raise HTTPException(status_code=400, detail="Esta canción no trae archivos de audio decodificables.")
 
     job_id = uuid.uuid4().hex[:12]
@@ -765,6 +1086,14 @@ async def api_drums(
                 else:
                     mix_stereo[:, : st.shape[1]] += st
 
+            if PUBLIC_QUOTA_ENABLED and mix_stereo is not None:
+                dur = float(mix_stereo.shape[1]) / float(SAMPLE_RATE)
+                if dur > PUBLIC_MAX_DURATION_SEC:
+                    max_min = int(round(PUBLIC_MAX_DURATION_SEC / 60.0))
+                    raise ValueError(
+                        f"El audio dura {dur/60.0:.1f} min (máximo {max_min} min en el servidor gratuito). Para temas más largos usá el Motor Local."
+                    )
+
             if from_stems:
                 drums_stereo = mix_stereo
             else:
@@ -785,6 +1114,8 @@ async def api_drums(
                     _set_job(job_id, stage="separating", pct=30, message="Separando batería con UVR HTDemucs...")
                     with _LOCK:
                         if demucs_model is None:
+                            from demucs.pretrained import get_model
+
                             demucs_model = get_model("htdemucs_6s")
                             demucs_model.eval()
                             _MODELS["demucs"] = demucs_model
@@ -825,7 +1156,7 @@ async def api_drums(
                     active_thresholds,
                     sensitivity=sensitivity,
                     drumsep_envs=drum_extras.get("ds_envs"),
-                    **V7_DRUM_DECODER_CFG,
+                    **get_drum_decoder_cfg(active_d_mode),
                 )
             else:
                 hits = probs_to_hits(probs, active_thresholds, sensitivity=sensitivity)
@@ -847,7 +1178,175 @@ async def api_drums(
                 result=payload,
             )
         except Exception as exc:
+            _QUOTA.refund(ip)
             _set_job(job_id, status="error", stage="error", message=str(exc), error=str(exc))
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"job_id": job_id}
+
+
+@app.post("/api/ai/inject-drums")
+async def api_inject_drums(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    sensitivity: int = Form(2),
+    include_emhx: bool = Form(True),
+    guitar_emhx: bool = Form(True),
+    save_drums_stem: bool = Form(False),
+    output_mode: str = Form("zip_full"),
+    folder_label: str = Form(""),
+):
+    """Inject Pro Drums V11/V12 into an uploaded community Clone Hero song folder (song.ogg + song.ini + notes.chart/mid)."""
+    _cleanup_old_jobs()
+    _enforce_public_guards(request)
+    if not files:
+        raise HTTPException(status_code=400, detail="Subí los archivos de la carpeta de la canción (audio + song.ini + notes.chart/notes.mid).")
+    if output_mode not in ("zip_full", "zip_patch", "sng"):
+        raise HTTPException(status_code=400, detail=f"Modo de salida inválido: {output_mode}")
+    ip = _client_ip(request)
+    ok_q, q_msg, q_snap = _QUOTA.acquire(ip)
+    if not ok_q:
+        raise HTTPException(status_code=429, detail={"message": q_msg, "code": "QUOTA_EXCEEDED", "quota": q_snap})
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="chb_community_drums_"))
+    saved_count = 0
+    total_bundle_bytes = 0
+    max_bundle = PUBLIC_MAX_BUNDLE_BYTES if PUBLIC_QUOTA_ENABLED else None
+    try:
+        for uf in files:
+            raw_name = (uf.filename or "").replace("\\", "/")
+            fname = Path(raw_name).name
+            if not fname or fname in (".", "..") or fname.startswith("."):
+                continue
+            rem = (max_bundle - total_bundle_bytes) if max_bundle is not None else None
+            data = await _read_upload_capped(uf, rem)
+            total_bundle_bytes += len(data)
+            dst_f = tmp_dir / fname
+            dst_f.write_bytes(data)
+            saved_count += 1
+            if PUBLIC_QUOTA_ENABLED and re.search(r"\.(ogg|opus|mp3|wav|flac|m4a)$", fname, re.IGNORECASE):
+                dur = _probe_audio_duration_sec(dst_f)
+                if dur is not None and dur > PUBLIC_MAX_DURATION_SEC:
+                    max_min = int(round(PUBLIC_MAX_DURATION_SEC / 60.0))
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"El audio '{fname}' dura {dur/60.0:.1f} min (máximo {max_min} min en el servidor gratuito). Para temas más largos usá el Motor Local.",
+                    )
+    except HTTPException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _QUOTA.refund(ip)
+        raise
+    except Exception as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _QUOTA.refund(ip)
+        raise HTTPException(status_code=400, detail=f"Error leyendo archivos subidos: {exc}")
+
+    if saved_count == 0:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _QUOTA.refund(ip)
+        raise HTTPException(status_code=400, detail="No se recibieron archivos válidos.")
+
+    job_id = uuid.uuid4().hex[:12]
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {
+            "kind": "inject_drums",
+            "status": "queued",
+            "stage": "queued",
+            "pct": 5,
+            "message": "Preparando inyección de Pro Drums IA...",
+            "created_at": time.time(),
+            "summary": None,
+            "result": None,
+            "media_type": "application/zip",
+            "filename": "song_pro_drums.zip",
+            "error": None,
+        }
+
+    def worker():
+        try:
+            sess, meta, demucs_model = _ensure_models()
+            from community_drums_injector import inject_pro_drums_into_song_dir
+
+            def _separate_drums(mix_stereo: np.ndarray) -> np.ndarray:
+                nonlocal demucs_model
+                drums_st = None
+                if _MODELS.get("studio_mode_ready") and supports_complex_gpu():
+                    try:
+                        from pro_separator import separate_roformer_6s, unload_separator_models
+
+                        with _LOCK:
+                            stems = separate_roformer_6s(mix_stereo, sr=SAMPLE_RATE, single_stem="drums")
+                            unload_separator_models("roformer")
+                        if stems and "drums" in stems:
+                            drums_st = stems["drums"]
+                    except Exception as exc:
+                        log.warning("BS-Roformer-SW fallback in inject-drums: %s", exc)
+                if drums_st is None:
+                    with _LOCK:
+                        if demucs_model is None:
+                            from demucs.pretrained import get_model
+
+                            demucs_model = get_model("htdemucs_6s")
+                            demucs_model.eval()
+                            _MODELS["demucs"] = demucs_model
+                        stems = separate_with_htdemucs(
+                            mix_stereo,
+                            demucs_model,
+                            device=_MODELS.get("torch_device") or get_torch_device_str(),
+                        )
+                    drums_st = stems["drums"]
+                return drums_st
+
+            models_ctx = {
+                "sess": sess,
+                "meta": meta,
+                "drums_v4_sess": _MODELS["drums_v4_sess"],
+                "drums_v4_meta": _MODELS["drums_v4_meta"],
+                "drums_v5_sess": _MODELS["drums_v5_sess"],
+                "drums_v5_meta": _MODELS["drums_v5_meta"],
+                "drums_v7_sess": _MODELS["drums_v7_sess"],
+                "drums_v7_meta": _MODELS["drums_v7_meta"],
+                "drums_v8_sess": _MODELS["drums_v8_sess"],
+                "drums_v8_meta": _MODELS["drums_v8_meta"],
+                "tom_cqt_sess": _MODELS["tom_cqt_sess"],
+                "drum_refiner_v10_sess": _MODELS["drum_refiner_v10_sess"],
+                "drum_refiner_v11_sess": _MODELS["drum_refiner_v11_sess"],
+                "drumsep_ready": bool(_MODELS["drumsep_ready"]),
+                "strum_drums_ready": bool(_MODELS["strum_drums_ready"]),
+                "drums_conformer_v11_ready": bool(_MODELS["drums_conformer_v11_ready"]),
+                "torch_device": _MODELS.get("torch_device") or get_torch_device_str(),
+                "drums_mode": WINNING_DRUMS_MODE,
+            }
+
+            out_bytes, out_filename, media_type, summary = inject_pro_drums_into_song_dir(
+                tmp_dir,
+                models_ctx=models_ctx,
+                separate_drums_fn=_separate_drums,
+                sensitivity=sensitivity,
+                include_emhx=include_emhx,
+                guitar_emhx=guitar_emhx,
+                save_drums_stem=save_drums_stem,
+                output_mode=output_mode,
+                folder_label=folder_label or None,
+                on_progress=lambda st, pc, msg: _set_job(job_id, status="running", stage=st, pct=pc, message=msg),
+            )
+            _set_job(
+                job_id,
+                status="done",
+                stage="done",
+                pct=100,
+                message=f"¡Pro Drums listos! ({summary['drumHits']} golpes Experto)",
+                summary=summary,
+                result=out_bytes,
+                media_type=media_type,
+                filename=out_filename,
+            )
+        except Exception as exc:
+            _QUOTA.refund(ip)
+            log.exception("inject-drums failed: %s", exc)
+            _set_job(job_id, status="error", stage="error", message=str(exc), error=str(exc))
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     threading.Thread(target=worker, daemon=True).start()
     return {"job_id": job_id}
@@ -882,10 +1381,18 @@ def api_job_result(job_id: str):
         kind = job["kind"]
         result = job["result"]
         summary = job["summary"]
+        media_type = job.get("media_type", "application/octet-stream")
+        filename = job.get("filename")
 
     if kind == "create":
         headers = {"X-CHB-Summary": json.dumps(summary or {})}
         return Response(content=result, media_type="application/octet-stream", headers=headers)
+    if kind == "inject_drums":
+        headers = {"X-CHB-Summary": json.dumps(summary or {})}
+        if filename:
+            safe_ascii = re.sub(r'[^A-Za-z0-9._() -]+', "_", filename)
+            headers["Content-Disposition"] = f'attachment; filename="{safe_ascii}"'
+        return Response(content=result, media_type=media_type, headers=headers)
     return JSONResponse(content=result)
 
 

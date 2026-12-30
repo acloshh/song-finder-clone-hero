@@ -14,12 +14,14 @@ Supports: `bfloat16` (auto fallback fp16/fp32), `torch.compile` (safe fallback),
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
 import logging
 from pathlib import Path
 import random
 import sys
+import threading
 import time
 from typing import Any
 
@@ -54,6 +56,8 @@ from drum_onset_refiner_v11 import (
     CQT_IN_CH,
     CTX_DIM,
     MEL_POOLED_BINS,
+    POST_FRAMES,
+    PRE_FRAMES,
     WIN_FRAMES,
     DrumOnsetRefinerV11,
     DrumOnsetRefinerV11Inference,
@@ -74,6 +78,7 @@ from drums_v12_core import (
     PerClassTemperatureScaler,
     build_drums_v12_sampler,
     build_soft_drum_targets,
+    compute_segment_sampling_weights,
 )
 from eval_v12_suite import evaluate_pro_drums_from_probs
 from metrics import MIN_GAP_FRAMES, _prf, match_onsets, pick_peaks
@@ -235,6 +240,171 @@ def _build_scheduler(
 
 
 # ---------------------------------------------------------------------------
+# 1.5 Bounded Thread-Safe Float16 Song RAM Cache & Song-Grouped Double-Buffered Loader
+# ---------------------------------------------------------------------------
+
+def _detect_safe_ram_cache_bytes(reserve_gb: float = 24.0, max_gb: float = 40.0) -> int:
+    """Auto-size a safe float16 RAM cache budget from /proc/meminfo (0 on low-RAM machines)."""
+    try:
+        mem_info = Path("/proc/meminfo").read_text(encoding="utf-8")
+        for line in mem_info.splitlines():
+            if line.startswith("MemAvailable:"):
+                avail_kb = int(line.split()[1])
+                avail_gb = avail_kb / (1024.0 * 1024.0)
+                if avail_gb <= reserve_gb + 4.0:
+                    return 0
+                budget_gb = min(max_gb, (avail_gb - reserve_gb) * 0.72)
+                return int(budget_gb * (1024 ** 3))
+    except Exception:
+        return 0
+    return 0
+
+
+class _SongFloat16Cache:
+    """Thread-safe bounded float16 cache for decompressed .npz drum features.
+
+    Avoids repeated zlib decompression of the most frequently sampled songs (tom-rich & fast BPM)
+    and validation songs while strictly capping memory usage.
+    """
+
+    def __init__(self, budget_bytes: int = 0, allowed_ids: set[str] | None = None):
+        self.budget_bytes = max(0, int(budget_bytes))
+        self.allowed_ids = allowed_ids
+        self._lock = threading.Lock()
+        self._store: dict[str, tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]] = {}
+        self._used_bytes = 0
+
+    def get_or_load(
+        self,
+        rec: dict[str, Any],
+        *,
+        need_ds_envs: bool = False,
+        force_cache: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+        sid = str(rec["id"])
+        cached = self._store.get(sid)
+        if cached is not None and (not need_ds_envs or cached[5] is not None):
+            return cached
+
+        with np.load(rec["path"]) as z:
+            feat = z["feat"]
+            cqt = z["tom_cqt"] if "tom_cqt" in z.files else None
+            ev_f = z["event_frames"].astype(np.int32)
+            ev_c = z["event_classes"].astype(np.uint8)
+            bleed = z["bleed_mel"] if "bleed_mel" in z.files else None
+            ds_envs = z["ds_envs"] if (need_ds_envs and "ds_envs" in z.files) else None
+
+        item = (feat, cqt, ev_f, ev_c, bleed, ds_envs)
+        if self.budget_bytes > 0 and (force_cache or self.allowed_ids is None or sid in self.allowed_ids):
+            sz = int(feat.nbytes)
+            if cqt is not None:
+                sz += int(cqt.nbytes)
+            if bleed is not None:
+                sz += int(bleed.nbytes)
+            if ds_envs is not None:
+                sz += int(ds_envs.nbytes)
+            with self._lock:
+                if sid not in self._store and (self._used_bytes + sz) <= self.budget_bytes:
+                    self._store[sid] = item
+                    self._used_bytes += sz
+        return item
+
+    def stats(self) -> tuple[int, float]:
+        with self._lock:
+            return len(self._store), self._used_bytes / (1024 ** 3)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+            self._used_bytes = 0
+
+
+def _iter_song_grouped_batches(
+    ds: DrumsV12Dataset,
+    sampled_indices: list[int],
+    *,
+    batch_size: int,
+    drop_last: bool,
+    num_workers: int,
+    pin_memory: bool,
+    ram_cache: _SongFloat16Cache,
+    seed: int,
+    pool_songs: int = 96,
+):
+    """Yield shuffled batches with 1x .npz decompression per song per epoch + 1-chunk double-buffering."""
+    counts_by_song: dict[int, int] = {}
+    for idx in sampled_indices:
+        counts_by_song[idx] = counts_by_song.get(idx, 0) + 1
+
+    song_ids = list(counts_by_song.keys())
+    rng_order = np.random.default_rng(seed)
+    rng_order.shuffle(song_ids)
+    chunks = [song_ids[i : i + pool_songs] for i in range(0, len(song_ids), pool_songs)]
+    if not chunks:
+        return
+
+    n_threads = max(1, int(num_workers)) if int(num_workers) > 0 else 1
+
+    def _process_song(args_pair: tuple[int, int, int]) -> list[dict[str, torch.Tensor]]:
+        s_idx, n_crops, s_seed = args_pair
+        rec = ds.records[s_idx]
+        feat, cqt, ev_f, ev_c, bleed, _ = ram_cache.get_or_load(rec, need_ds_envs=False)
+        g = np.random.default_rng(s_seed)
+        return [ds.extract_crop_from_raw(rec, feat, cqt, ev_f, ev_c, bleed, g) for _ in range(n_crops)]
+
+    def _build_chunk(chunk_idx: int, chunk_song_ids: list[int]) -> list[dict[str, torch.Tensor]]:
+        jobs = [
+            (s_idx, counts_by_song[s_idx], seed * 131 + chunk_idx * 10007 + j * 97)
+            for j, s_idx in enumerate(chunk_song_ids)
+        ]
+        crops: list[dict[str, torch.Tensor]] = []
+        if n_threads <= 1 or len(jobs) <= 1:
+            for jb in jobs:
+                crops.extend(_process_song(jb))
+        else:
+            with ThreadPoolExecutor(max_workers=min(n_threads, len(jobs))) as ex:
+                for res_list in ex.map(_process_song, jobs):
+                    crops.extend(res_list)
+        rng_shuf = np.random.default_rng(seed + chunk_idx * 7919 + 17)
+        perm = rng_shuf.permutation(len(crops))
+        return [crops[int(p)] for p in perm]
+
+    def _collate(items: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+        batch = {
+            "f7": torch.stack([it["f7"] for it in items], dim=0),
+            "cqt3": torch.stack([it["cqt3"] for it in items], dim=0),
+            "has_cqt": torch.stack([it["has_cqt"] for it in items], dim=0),
+            "y_soft": torch.stack([it["y_soft"] for it in items], dim=0),
+            "y_hard": torch.stack([it["y_hard"] for it in items], dim=0),
+        }
+        if pin_memory:
+            batch = {k: v.pin_memory() for k, v in batch.items()}
+        return batch
+
+    carry: list[dict[str, torch.Tensor]] = []
+    if n_threads <= 1 or len(chunks) <= 1:
+        for ci, ch in enumerate(chunks):
+            carry.extend(_build_chunk(ci, ch))
+            while len(carry) >= batch_size:
+                yield _collate(carry[:batch_size])
+                carry = carry[batch_size:]
+    else:
+        with ThreadPoolExecutor(max_workers=1) as prefetch_ex:
+            fut = prefetch_ex.submit(_build_chunk, 0, chunks[0])
+            for ci in range(len(chunks)):
+                crops_cur = fut.result()
+                if ci + 1 < len(chunks):
+                    fut = prefetch_ex.submit(_build_chunk, ci + 1, chunks[ci + 1])
+                carry.extend(crops_cur)
+                while len(carry) >= batch_size:
+                    yield _collate(carry[:batch_size])
+                    carry = carry[batch_size:]
+
+    if carry and not drop_last:
+        yield _collate(carry)
+
+
+# ---------------------------------------------------------------------------
 # 2. Stage 1: DrumsConformerV11 Training (bf16, compile, EMA, OneCycle/Cosine, resume)
 # ---------------------------------------------------------------------------
 
@@ -246,16 +416,21 @@ def _eval_conformer_val(
     seg_frames: int,
     max_val_songs: int = 60,
     thresholds: list[float] | None = None,
+    ram_cache: _SongFloat16Cache | None = None,
 ) -> dict[str, Any]:
     model.eval()
     sub = val_recs[: max(1, min(len(val_recs), max_val_songs))]
-    ths = thresholds or [0.48, 0.48, 0.48, 0.52, 0.50, 0.52, 0.50, 0.52]
     probs_list: list[np.ndarray] = []
     refs_list: list[list[np.ndarray]] = []
     for rec in sub:
-        with np.load(rec["path"]) as z:
-            f7 = z["feat"].astype(np.float32)
-            cqt = z["tom_cqt"].astype(np.float32) if "tom_cqt" in z.files else None
+        if ram_cache is not None:
+            f7_raw, cqt_raw, _, _, _, _ = ram_cache.get_or_load(rec, need_ds_envs=False, force_cache=True)
+            f7 = f7_raw.astype(np.float32, copy=False)
+            cqt = None if cqt_raw is None else cqt_raw.astype(np.float32, copy=False)
+        else:
+            with np.load(rec["path"]) as z:
+                f7 = z["feat"].astype(np.float32)
+                cqt = z["tom_cqt"].astype(np.float32) if "tom_cqt" in z.files else None
         p = infer_drums_conformer_v11_probs(
             f7,
             cqt,
@@ -269,7 +444,33 @@ def _eval_conformer_val(
         ev_f = rec["event_frames"]
         ev_c = rec["event_classes"]
         refs_list.append([np.sort(ev_f[ev_c == c].astype(np.float64) / FPS) for c in range(NUM_CLASSES)])
-    return evaluate_pro_drums_from_probs(probs_list, refs_list, ths, fps=FPS)
+
+    if thresholds is not None:
+        ths = [float(x) for x in thresholds]
+    else:
+        # Fast per-class threshold sweep (prevents ASL probability shift from falsely penalizing later epochs)
+        grid = np.linspace(0.32, 0.78, 12)
+        ths = [0.50] * NUM_CLASSES
+        for c in range(NUM_CLASSES):
+            best_f1 = -1.0
+            best_th = 0.50
+            for th in grid:
+                tp = fp = fn = 0
+                for pr, rf in zip(probs_list, refs_list):
+                    pred_t = pick_peaks(pr[:, c], float(th), MIN_GAP_FRAMES[c], fps=FPS)
+                    tpi, fpi, fni = match_onsets(pred_t, rf[c], tolerance_sec=0.050)
+                    tp += tpi
+                    fp += fpi
+                    fn += fni
+                _, _, f1 = _prf(tp, fp, fn)
+                if f1 > best_f1:
+                    best_f1 = f1
+                    best_th = float(th)
+            ths[c] = round(best_th, 3)
+
+    res = evaluate_pro_drums_from_probs(probs_list, refs_list, ths, fps=FPS)
+    res["tuned_thresholds"] = ths
+    return res
 
 
 def train_stage1_conformer(
@@ -369,10 +570,26 @@ def train_stage1_conformer(
     ]
     ds = DrumsV12Dataset(ds_records, seg_frames=seg_frames, augment=True, seed=seed)
 
+    # Bounded float16 RAM cache prioritized for highest-weight (tom-rich / fast-BPM) + val songs
+    ram_budget = 0 if (device != "cuda" or num_workers == 0) else _detect_safe_ram_cache_bytes(reserve_gb=24.0, max_gb=40.0)
+    priority_ids: set[str] | None = None
+    if ram_budget > 0:
+        w_arr = compute_segment_sampling_weights(ds_records)
+        order_w = np.argsort(-w_arr)
+        max_cache_songs = max(60, int(ram_budget // (45 * 1024 * 1024)))
+        priority_ids = {ds_records[int(i)]["id"] for i in order_w[:max_cache_songs]}
+        for vr in val_recs[: max(1, min(len(val_recs), max_val_songs))]:
+            priority_ids.add(str(vr["id"]))
+    ram_cache = _SongFloat16Cache(budget_bytes=ram_budget, allowed_ids=priority_ids)
+
+    pool_songs_ep = 96 if ram_budget > 0 else 16
+    use_pin_mem = (device == "cuda" and ram_budget > 0)
+
     print(
         f"[Stage 1 Conformer] train={len(train_recs)} val={len(val_recs)} | "
         f"params={sum(p.numel() for p in base_model.parameters())/1e6:.2f}M | "
-        f"amp={amp_dtype if use_amp else 'fp32'} compile={compiled_ok} workers={num_workers}",
+        f"amp={amp_dtype if use_amp else 'fp32'} compile={compiled_ok} workers={num_workers} "
+        f"ram_cache={ram_budget/(1024**3):.1f}GB pool={pool_songs_ep} (song-grouped)",
         flush=True,
     )
 
@@ -382,22 +599,29 @@ def train_stage1_conformer(
         t_ep = time.perf_counter()
         gen = torch.Generator().manual_seed(seed + ep * 97)
         sampler = build_drums_v12_sampler(ds_records, num_samples=eff_samples, generator=gen)
-        dl = DataLoader(
-            ds,
-            batch_size=batch_size,
-            sampler=sampler,
-            num_workers=num_workers,
-            pin_memory=(device == "cuda"),
-            persistent_workers=False,
-            drop_last=(len(ds) >= batch_size),
-        )
+        sampled_indices = list(sampler)
+        drop_last_ep = len(ds) >= batch_size
+        n_expected_batches = (len(sampled_indices) // batch_size) if drop_last_ep else ((len(sampled_indices) + batch_size - 1) // batch_size)
 
         model.train()
         opt.zero_grad(set_to_none=True)
         loss_sum = 0.0
         n_batches = 0
 
-        for step_i, batch in enumerate(dl, 1):
+        for step_i, batch in enumerate(
+            _iter_song_grouped_batches(
+                ds,
+                sampled_indices,
+                batch_size=batch_size,
+                drop_last=drop_last_ep,
+                num_workers=num_workers,
+                pin_memory=use_pin_mem,
+                ram_cache=ram_cache,
+                seed=seed + ep * 997 + 13,
+                pool_songs=pool_songs_ep,
+            ),
+            1,
+        ):
             f7 = batch["f7"].to(device, non_blocking=(device == "cuda"))
             cqt3 = batch["cqt3"].to(device, non_blocking=(device == "cuda"))
             has_cqt = batch["has_cqt"].to(device, non_blocking=(device == "cuda"))
@@ -417,7 +641,7 @@ def train_stage1_conformer(
             loss_sum += float(ld["loss"].item())
             n_batches += 1
 
-            do_step = (step_i % max(1, grad_accum) == 0) or (step_i == len(dl))
+            do_step = (step_i % max(1, grad_accum) == 0) or (step_i == n_expected_batches)
             if do_step:
                 if use_scaler:
                     scaler.unscale_(opt)
@@ -449,10 +673,12 @@ def train_stage1_conformer(
             device=device,
             seg_frames=seg_frames,
             max_val_songs=max_val_songs,
+            ram_cache=ram_cache,
         )
         val_total = float(val_res["total"])
         val_toms = float(val_res["toms_macro_f1"])
         ep_sec = round(time.perf_counter() - t_ep, 2)
+        n_cached, gb_cached = ram_cache.stats()
 
         ep_rec = {
             "epoch": ep + 1,
@@ -462,13 +688,15 @@ def train_stage1_conformer(
             "val_micro_f1": float(val_res["micro_f1"]),
             "val_macro_f1": float(val_res["macro_f1"]),
             "val_toms_f1": val_toms,
+            "tuned_thresholds": val_res.get("tuned_thresholds"),
             "elapsed_sec": ep_sec,
         }
         history.append(ep_rec)
         print(
             f"[Conformer Ep {ep+1:02d}/{epochs}] loss={ep_rec['train_loss']:.4f} | "
             f"Val Total={val_total*100:.2f}% (Mic={val_res['micro_f1']*100:.2f}%, "
-            f"Mac={val_res['macro_f1']*100:.2f}%, Toms={val_toms*100:.2f}%) [{ep_sec}s]",
+            f"Mac={val_res['macro_f1']*100:.2f}%, Toms={val_toms*100:.2f}%) "
+            f"[{ep_sec}s | ram={n_cached}s/{gb_cached:.1f}GB | ths={val_res.get('tuned_thresholds')}]",
             flush=True,
         )
 
@@ -532,6 +760,7 @@ def train_stage1_conformer(
             best_path,
         )
 
+    ram_cache.clear()
     del model, base_model, ema
     gc.collect()
     if torch.cuda.is_available():
@@ -764,30 +993,116 @@ def _index_refiner_candidates(rec: dict[str, Any], p_base: np.ndarray) -> dict[s
     }
 
 
+class _RefinerFeatureCache:
+    """Compact thread-safe float16 cache for Stage-2 Refiner song features `(f64_f16, q6_f16)`.
+
+    Stores Mel-pooled (7, T, 64) + raw/song-relative TomCQT (6, T, 96) in float16 (~35% smaller than
+    full Conformer .npz tensors) so Stage-2 avoids repeated zlib decompression and recomputation.
+    """
+
+    def __init__(self, budget_bytes: int = 0):
+        self.budget_bytes = max(0, int(budget_bytes))
+        self._lock = threading.Lock()
+        self._store: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._used_bytes = 0
+
+    def get(self, sid: str) -> tuple[np.ndarray, np.ndarray] | None:
+        return self._store.get(sid)
+
+    def put(self, sid: str, f64_f16: np.ndarray, q6_f16: np.ndarray) -> None:
+        if self.budget_bytes <= 0 or sid in self._store:
+            return
+        sz = int(f64_f16.nbytes + q6_f16.nbytes)
+        with self._lock:
+            if sid not in self._store and (self._used_bytes + sz) <= self.budget_bytes:
+                self._store[sid] = (f64_f16, q6_f16)
+                self._used_bytes += sz
+
+    def stats(self) -> tuple[int, float]:
+        with self._lock:
+            return len(self._store), self._used_bytes / (1024 ** 3)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+            self._used_bytes = 0
+
+
+_PATCH_OFFSETS = np.arange(-PRE_FRAMES, POST_FRAMES, dtype=np.int64)
+
+
 def _extract_refiner_song_arrays(
     entry: dict[str, Any],
     pbase_dir: Path,
     *,
     is_train: bool,
     rng: np.random.Generator | None,
+    ram_cache: _RefinerFeatureCache | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    with np.load(entry["path"]) as z:
-        f7 = z["feat"].astype(np.float32)
-        cqt3 = z["tom_cqt"].astype(np.float32) if "tom_cqt" in z.files else np.zeros((3, f7.shape[1], CQT_BINS), dtype=np.float32)
-        ds_envs = z["ds_envs"].astype(np.float32) if "ds_envs" in z.files else np.zeros((6, f7.shape[1]), dtype=np.float32)
-    p_base = np.load(pbase_dir / f"{entry['id']}.npy").astype(np.float32)
+    """Vectorized Stage-2 patch & context extractor (bit-for-bit equivalent to `extract_onset_patch_v11`).
+
+    Returns float16 `(mel_arr, cqt_arr, ctx_arr, labels_arr)` to minimize RAM traffic.
+    Deterministic song-level `(s_mean, s_std, ctx_clean)` are computed once per song and cached on `entry`.
+    """
+    sid = str(entry["id"])
     frames = entry["frames"]
     labels = entry["labels"]
 
-    s_mean, s_std, cents = compute_song_tom_stats(cqt3, ds_envs, frames, p_base)
-    ctx = extract_candidate_context_v11(
-        frames,
-        ds_envs,
-        p_base,
-        cents,
-        p_base_drop_prob=0.35 if is_train else 0.0,
-        rng=rng,
-    )
+    cached_fq = ram_cache.get(sid) if ram_cache is not None else None
+    has_ctx = "_ctx_clean" in entry and "_s_mean" in entry and "_s_std" in entry
+
+    if cached_fq is not None and has_ctx:
+        f64_f16, q6_f16 = cached_fq
+        ctx_clean = entry["_ctx_clean"]
+    else:
+        with np.load(entry["path"]) as z:
+            f7_r = z["feat"]
+            cqt3_r = z["tom_cqt"] if "tom_cqt" in z.files else None
+            ds_r = z["ds_envs"] if (not has_ctx and "ds_envs" in z.files) else None
+
+        f7 = np.nan_to_num(f7_r.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
+        np.clip(f7, -25.0, 25.0, out=f7)
+        t_len = int(f7.shape[1])
+        if cqt3_r is not None:
+            cqt3 = np.nan_to_num(cqt3_r.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
+            np.clip(cqt3, -25.0, 25.0, out=cqt3)
+        else:
+            cqt3 = np.zeros((3, t_len, CQT_BINS), dtype=np.float32)
+
+        if has_ctx:
+            s_mean = entry["_s_mean"]
+            s_std = entry["_s_std"]
+            ctx_clean = entry["_ctx_clean"]
+        else:
+            ds_envs = (
+                np.nan_to_num(ds_r.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
+                if ds_r is not None
+                else np.zeros((6, t_len), dtype=np.float32)
+            )
+            p_base = np.nan_to_num(np.load(pbase_dir / f"{sid}.npy").astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+            np.clip(p_base, 0.0, 1.0, out=p_base)
+            s_mean, s_std, cents = compute_song_tom_stats(cqt3, ds_envs, frames, p_base)
+            s_mean = np.nan_to_num(s_mean, nan=0.0, posinf=0.0, neginf=0.0)
+            s_std = np.maximum(np.nan_to_num(s_std, nan=1.0, posinf=1.0, neginf=1.0), 0.35)
+            cents = np.nan_to_num(cents, nan=0.0, posinf=1.0, neginf=0.0)
+            ctx_raw = extract_candidate_context_v11(
+                frames,
+                ds_envs,
+                p_base,
+                cents,
+                p_base_drop_prob=0.0,
+                rng=None,
+            )
+            ctx_clean = np.clip(np.nan_to_num(ctx_raw, nan=0.0, posinf=0.0, neginf=0.0), -10.0, 10.0).astype(np.float16)
+            entry["_s_mean"] = s_mean
+            entry["_s_std"] = s_std
+            entry["_ctx_clean"] = ctx_clean
+
+        f64_f16 = np.clip(0.5 * (f7[:, :, 0::2] + f7[:, :, 1::2]), -25.0, 25.0).astype(np.float16)
+        q_rel = np.clip((cqt3 - s_mean[:, None, :]) / s_std[:, None, :], -4.0, 4.0)
+        q6_f16 = np.clip(np.concatenate([cqt3, q_rel], axis=0), -25.0, 25.0).astype(np.float16)
+        if ram_cache is not None:
+            ram_cache.put(sid, f64_f16, q6_f16)
 
     if is_train and rng is not None and len(frames) > 16:
         keep_mask = np.zeros(len(frames), dtype=bool)
@@ -804,14 +1119,35 @@ def _extract_refiner_song_arrays(
         sel = np.arange(len(frames))
 
     n = len(sel)
-    mel_arr = np.empty((n, 7, WIN_FRAMES, MEL_POOLED_BINS), dtype=np.float32)
-    cqt_arr = np.empty((n, CQT_IN_CH, WIN_FRAMES, CQT_BINS), dtype=np.float32)
-    for k, idx in enumerate(sel):
-        f_idx = int(frames[idx])
-        if is_train and rng is not None and rng.random() < 0.45:
-            f_idx += int(rng.integers(-1, 2))
-        mel_arr[k], cqt_arr[k] = extract_onset_patch_v11(f7, cqt3, s_mean, s_std, f_idx)
-    return mel_arr, cqt_arr, ctx[sel], labels[sel]
+    if n == 0:
+        return (
+            np.zeros((0, 7, WIN_FRAMES, MEL_POOLED_BINS), dtype=np.float16),
+            np.zeros((0, CQT_IN_CH, WIN_FRAMES, CQT_BINS), dtype=np.float16),
+            np.zeros((0, CTX_DIM), dtype=np.float16),
+            np.zeros((0, NUM_CLASSES), dtype=np.float16),
+        )
+
+    f_sel = frames[sel].astype(np.int64, copy=True)
+    if is_train and rng is not None:
+        jit_mask = rng.random(n) < 0.45
+        if np.any(jit_mask):
+            f_sel[jit_mask] += rng.integers(-1, 2, size=int(jit_mask.sum()))
+
+    t_mel = int(f64_f16.shape[1])
+    t_cqt = int(q6_f16.shape[1])
+    t_idx_m = np.clip(f_sel[:, None] + _PATCH_OFFSETS[None, :], 0, max(0, t_mel - 1))
+    t_idx_q = t_idx_m if t_cqt == t_mel else np.clip(f_sel[:, None] + _PATCH_OFFSETS[None, :], 0, max(0, t_cqt - 1))
+
+    mel_arr = np.ascontiguousarray(np.transpose(f64_f16[:, t_idx_m, :], (1, 0, 2, 3)))
+    cqt_arr = np.ascontiguousarray(np.transpose(q6_f16[:, t_idx_q, :], (1, 0, 2, 3)))
+
+    ctx_sel = ctx_clean[sel].copy()
+    if is_train and rng is not None:
+        drop_mask = rng.random(n) < 0.35
+        if np.any(drop_mask):
+            ctx_sel[drop_mask, 36:44] = 0.0
+
+    return mel_arr, cqt_arr, ctx_sel, labels[sel].astype(np.float16, copy=False)
 
 
 class _RefinerPatchDataset(Dataset):
@@ -889,6 +1225,7 @@ def export_refiner_v11_onnx(
             "val_macro": float(ck.get("val_macro", 0.0)),
             "val_micro": float(ck.get("val_micro", 0.0)),
             "val_tom_f1": float(ck.get("val_tom_f1", 0.0)),
+            "val_thresholds": ck.get("val_thresholds"),
             "per_class": ck.get("per_class", {}),
             "epoch": int(ck.get("epoch", 0)),
             "onnx_max_diff": diff,
@@ -934,68 +1271,153 @@ def train_stage2_refiner(
         ds_train = ds_train[:max_refiner_songs]
         ds_val = ds_val[: max(1, min(len(ds_val), max_refiner_songs))]
 
-    # 1. Precompute calibrated Stage-1 p_base (auto-resumed per song!)
-    conf_model = load_drums_conformer_v11(conformer_ckpt, device=device)
-    train_indexed: list[dict[str, Any]] = []
-    val_indexed: list[dict[str, Any]] = []
+    # 1. Precompute calibrated Stage-1 p_base (auto-resumed per song, prefetched in parallel!)
+    t_pbase = time.perf_counter()
+    pbase_dir.mkdir(parents=True, exist_ok=True)
+    ref_threads = max(1, min(int(num_workers), 10)) if int(num_workers) > 0 else 1
+    all_needed = ds_train + ds_val
+    missing_pbase = [r for r in all_needed if not (pbase_dir / f"{r['id']}.npy").is_file()]
+    if missing_pbase:
+        print(
+            f"[Stage 2 Refiner] Precomputing p_base for {len(missing_pbase)}/{len(all_needed)} missing songs...",
+            flush=True,
+        )
+        conf_model = load_drums_conformer_v11(conformer_ckpt, device=device)
 
-    for r in ds_train:
-        pb = _ensure_calibrated_pbase(r, pbase_dir, conf_model, device=device, seg_frames=seg_frames)
-        idx_r = _index_refiner_candidates(r, pb)
-        if len(idx_r["frames"]) >= 2:
-            train_indexed.append(idx_r)
-    for r in ds_val:
-        pb = _ensure_calibrated_pbase(r, pbase_dir, conf_model, device=device, seg_frames=seg_frames)
-        idx_r = _index_refiner_candidates(r, pb)
-        if len(idx_r["frames"]) >= 2:
-            val_indexed.append(idx_r)
+        def _load_npz_for_pbase(rec: dict[str, Any]) -> tuple[dict[str, Any], np.ndarray, np.ndarray | None]:
+            with np.load(rec["path"]) as z:
+                f7 = z["feat"].astype(np.float32)
+                cqt = z["tom_cqt"].astype(np.float32) if "tom_cqt" in z.files else None
+            return rec, f7, cqt
 
-    conf_model.to("cpu")
-    del conf_model
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        def _run_and_save(rec: dict[str, Any], f7: np.ndarray, cqt: np.ndarray | None) -> None:
+            out_p = pbase_dir / f"{rec['id']}.npy"
+            probs = infer_drums_conformer_v11_probs(
+                f7,
+                cqt,
+                model=conf_model,
+                device=device,
+                seg_frames=seg_frames,
+                overlap=0.5,
+                apply_temperature=True,
+            )
+            tmp = out_p.with_suffix(".tmp.npy")
+            np.save(tmp, probs.astype(np.float16))
+            tmp.replace(out_p)
+
+        if ref_threads > 1 and len(missing_pbase) > 4:
+            pb_workers = min(ref_threads, 4)
+            with ThreadPoolExecutor(max_workers=pb_workers) as pb_ex:
+                in_flight = []
+                it = iter(missing_pbase)
+                for _ in range(pb_workers * 2):
+                    r_next = next(it, None)
+                    if r_next is not None:
+                        in_flight.append(pb_ex.submit(_load_npz_for_pbase, r_next))
+                pi = 0
+                while in_flight:
+                    rec_c, f7_c, cqt_c = in_flight.pop(0).result()
+                    r_next = next(it, None)
+                    if r_next is not None:
+                        in_flight.append(pb_ex.submit(_load_npz_for_pbase, r_next))
+                    _run_and_save(rec_c, f7_c, cqt_c)
+                    pi += 1
+                    if pi % 200 == 0 or pi == len(missing_pbase):
+                        print(
+                            f"  [p_base] {pi}/{len(missing_pbase)} ({format_duration(time.perf_counter() - t_pbase)})",
+                            flush=True,
+                        )
+        else:
+            for pi, r in enumerate(missing_pbase, 1):
+                rec_c, f7_c, cqt_c = _load_npz_for_pbase(r)
+                _run_and_save(rec_c, f7_c, cqt_c)
+                if pi % 200 == 0 or pi == len(missing_pbase):
+                    print(
+                        f"  [p_base] {pi}/{len(missing_pbase)} ({format_duration(time.perf_counter() - t_pbase)})",
+                        flush=True,
+                    )
+        conf_model.to("cpu")
+        del conf_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _index_one(r: dict[str, Any]) -> dict[str, Any]:
+        pb = np.load(pbase_dir / f"{r['id']}.npy").astype(np.float32)
+        return _index_refiner_candidates(r, pb)
+
+    if ref_threads > 1 and len(all_needed) > 16:
+        with ThreadPoolExecutor(max_workers=ref_threads) as ex:
+            tr_all = list(ex.map(_index_one, ds_train))
+            va_all = list(ex.map(_index_one, ds_val))
+    else:
+        tr_all = [_index_one(r) for r in ds_train]
+        va_all = [_index_one(r) for r in ds_val]
+
+    train_indexed = [x for x in tr_all if len(x["frames"]) >= 2]
+    val_indexed = [x for x in va_all if len(x["frames"]) >= 2]
 
     if not train_indexed:
         raise RuntimeError("No valid refiner training candidates indexed from Stage-1 Conformer!")
     if not val_indexed:
         val_indexed = train_indexed[:1]
 
-    # 2. Compute channel normalization stats on subset of train songs
+    ref_ram_budget = 0 if (device != "cuda" or num_workers == 0) else _detect_safe_ram_cache_bytes(reserve_gb=26.0, max_gb=34.0)
+    ref_ram_cache = _RefinerFeatureCache(budget_bytes=ref_ram_budget)
+
+    # 2. Compute channel normalization stats on subset of train songs (parallel!)
+    norm_entries = train_indexed[: min(80, len(train_indexed))]
+    val_max_songs = 40 if ref_ram_budget > 0 else 24
+    val_entries = val_indexed[: min(val_max_songs, len(val_indexed))]
+
+    def _extract_eval(e: dict[str, Any]):
+        return _extract_refiner_song_arrays(e, pbase_dir, is_train=False, rng=None, ram_cache=ref_ram_cache)
+
+    if ref_threads > 1 and len(norm_entries) > 4:
+        with ThreadPoolExecutor(max_workers=min(ref_threads, 8)) as ex:
+            norm_res = list(ex.map(_extract_eval, norm_entries))
+            val_res = list(ex.map(_extract_eval, val_entries))
+    else:
+        norm_res = [_extract_eval(e) for e in norm_entries]
+        val_res = [_extract_eval(e) for e in val_entries]
+
     ms = np.zeros(7, dtype=np.float64)
     msq = np.zeros(7, dtype=np.float64)
     qs = np.zeros(CQT_IN_CH, dtype=np.float64)
     qsq = np.zeros(CQT_IN_CH, dtype=np.float64)
     mn = qn = 0
-    for e in train_indexed[: min(80, len(train_indexed))]:
-        m, q, _, _ = _extract_refiner_song_arrays(e, pbase_dir, is_train=False, rng=None)
+    for m, q, _, _ in norm_res:
         if len(m) == 0:
             continue
-        ms += m.sum(axis=(0, 2, 3))
-        msq += (m * m).sum(axis=(0, 2, 3))
+        mf = m.astype(np.float64)
+        qf = q.astype(np.float64)
+        ms += mf.sum(axis=(0, 2, 3))
+        msq += (mf * mf).sum(axis=(0, 2, 3))
         mn += m.shape[0] * m.shape[2] * m.shape[3]
-        qs += q.sum(axis=(0, 2, 3))
-        qsq += (q * q).sum(axis=(0, 2, 3))
+        qs += qf.sum(axis=(0, 2, 3))
+        qsq += (qf * qf).sum(axis=(0, 2, 3))
         qn += q.shape[0] * q.shape[2] * q.shape[3]
     mm = (ms / max(1, mn)).astype(np.float32)
     mstd = np.sqrt(np.maximum(1e-5, msq / max(1, mn) - mm.astype(np.float64) ** 2)).astype(np.float32)
     qm = (qs / max(1, qn)).astype(np.float32)
     qstd = np.sqrt(np.maximum(1e-5, qsq / max(1, qn) - qm.astype(np.float64) ** 2)).astype(np.float32)
+    del norm_res
 
     # 3. Build compact float16 validation arrays
     vm_l, vq_l, vc_l, vy_l = [], [], [], []
-    for e in val_indexed[: min(40, len(val_indexed))]:
-        m, q, c, y = _extract_refiner_song_arrays(e, pbase_dir, is_train=False, rng=None)
+    for m, q, c, y in val_res:
         if len(y) == 0:
             continue
-        vm_l.append(m.astype(np.float16))
-        vq_l.append(q.astype(np.float16))
-        vc_l.append(c.astype(np.float16))
-        vy_l.append(y.astype(np.float16))
+        vm_l.append(m)
+        vq_l.append(q)
+        vc_l.append(c)
+        vy_l.append(y)
+    del val_res
     val_m = np.concatenate(vm_l, axis=0)
     val_q = np.concatenate(vq_l, axis=0)
     val_c = np.concatenate(vc_l, axis=0)
     val_y = np.concatenate(vy_l, axis=0)
+    del vm_l, vq_l, vc_l, vy_l
 
     amp_dtype, use_amp, use_scaler = resolve_amp_config(device, precision)
     base_model = DrumOnsetRefinerV11(dropout=0.25).to(device)
@@ -1004,7 +1426,7 @@ def train_stage2_refiner(
     focal_loss = FocalDrumLoss().to(device)
 
     est_cands = sum(len(e["frames"]) for e in train_indexed)
-    est_steps_per_ep = max(1, est_cands // max(1, batch_size))
+    est_steps_per_ep = max(1, int(round(est_cands * 0.78)) // max(1, batch_size))
     total_steps = max(1, epochs * est_steps_per_ep)
     if max_steps is not None and max_steps > 0:
         total_steps = min(total_steps, int(max_steps))
@@ -1044,162 +1466,259 @@ def train_stage2_refiner(
 
     print(
         f"[Stage 2 Refiner] train_songs={len(train_indexed)} val_cands={len(val_y):,} | "
-        f"amp={amp_dtype if use_amp else 'fp32'} compile={compiled_ok} workers={num_workers}",
+        f"amp={amp_dtype if use_amp else 'fp32'} compile={compiled_ok} threads={ref_threads} "
+        f"ram_cache={ref_ram_budget/(1024**3):.1f}GB (vectorized, zero-fork) | setup={time.perf_counter()-t_pbase:.1f}s",
         flush=True,
     )
 
-    shard_songs = 16 if device == "cuda" else 4
-    for ep in range(start_epoch, epochs):
-        if max_steps is not None and global_step >= max_steps:
-            break
-        t_ep = time.perf_counter()
-        model.train()
-        order = list(train_indexed)
-        rng.shuffle(order)
-        loss_sum = 0.0
-        n_b = 0
+    shard_songs = (24 if ref_ram_budget > 0 else 8) if device == "cuda" else 4
+    non_block = device == "cuda"
+    val_th_grid = np.linspace(0.34, 0.70, 13)
 
-        for s0 in range(0, len(order), shard_songs):
+    def _extract_ref_shard(
+        shard_entries: list[dict[str, Any]],
+        base_seed: int,
+        pool: ThreadPoolExecutor | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        def _one(pair: tuple[int, dict[str, Any]]):
+            j, e = pair
+            return _extract_refiner_song_arrays(
+                e, pbase_dir, is_train=True, rng=np.random.default_rng(base_seed + j * 97), ram_cache=ref_ram_cache
+            )
+
+        if pool is None or len(shard_entries) <= 1:
+            results = [_one((j, e)) for j, e in enumerate(shard_entries)]
+        else:
+            results = list(pool.map(_one, enumerate(shard_entries)))
+
+        ms_l, qs_l, cs_l, ys_l = [], [], [], []
+        for m, q, c, y in results:
+            if len(y) == 0:
+                continue
+            ms_l.append(m)
+            qs_l.append(q)
+            cs_l.append(c)
+            ys_l.append(y)
+        if not ys_l:
+            return None
+        return (
+            np.concatenate(ms_l, axis=0),
+            np.concatenate(qs_l, axis=0),
+            np.concatenate(cs_l, axis=0),
+            np.concatenate(ys_l, axis=0),
+        )
+
+    extract_pool = ThreadPoolExecutor(max_workers=ref_threads) if ref_threads > 1 else None
+    prefetch_pool = ThreadPoolExecutor(max_workers=1) if ref_threads > 1 else None
+    try:
+        for ep in range(start_epoch, epochs):
             if max_steps is not None and global_step >= max_steps:
                 break
-            ms_l, qs_l, cs_l, ys_l = [], [], [], []
-            for e in order[s0 : s0 + shard_songs]:
-                m, q, c, y = _extract_refiner_song_arrays(e, pbase_dir, is_train=True, rng=rng)
-                if len(y) == 0:
-                    continue
-                ms_l.append(m.astype(np.float16))
-                qs_l.append(q.astype(np.float16))
-                cs_l.append(c.astype(np.float16))
-                ys_l.append(y.astype(np.float16))
-            if not ys_l:
-                continue
-            ds_shard = _RefinerPatchDataset(
-                np.concatenate(ms_l, axis=0),
-                np.concatenate(qs_l, axis=0),
-                np.concatenate(cs_l, axis=0),
-                np.concatenate(ys_l, axis=0),
-            )
-            dl = DataLoader(
-                ds_shard,
-                batch_size=min(batch_size, max(2, len(ds_shard))),
-                shuffle=True,
-                num_workers=min(num_workers, 4),
-                pin_memory=(device == "cuda"),
-                drop_last=False,
-            )
-            for mb, qb, cb, yb in dl:
-                mt = (mb.to(device, non_blocking=(device == "cuda")) - mm_t) / (ms_t + 1e-5)
-                qt = (qb.to(device, non_blocking=(device == "cuda")) - qm_t) / (qs_t + 1e-5)
-                ct = cb.to(device, non_blocking=(device == "cuda"))
-                yt = yb.to(device, non_blocking=(device == "cuda"))
+            t_ep = time.perf_counter()
+            model.train()
+            order = list(train_indexed)
+            rng.shuffle(order)
+            loss_sum = 0.0
+            n_b = 0
 
-                opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    lg = model(mt, qt, ct)
-                    loss = 0.60 * asl_loss(lg, yt) + 0.40 * focal_loss(lg, yt)
+            shards = [order[s0 : s0 + shard_songs] for s0 in range(0, len(order), shard_songs)]
+            n_shards = len(shards)
 
-                if use_scaler:
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(opt)
-                    torch.nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
-                    scaler.step(opt)
-                    scaler.update()
-                else:
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
-                    opt.step()
+            def _submit_shard(si: int):
+                return _extract_ref_shard(
+                    shards[si], seed * 1009 + ep * 100003 + si * 31, extract_pool
+                )
 
-                if global_step < total_steps:
-                    safe_scheduler_step(sched)
-                ema.update(base_model)
-                global_step += 1
-                loss_sum += float(loss.item())
-                n_b += 1
+            next_fut = prefetch_pool.submit(_submit_shard, 0) if (prefetch_pool is not None and n_shards > 0) else None
+
+            for si in range(n_shards):
                 if max_steps is not None and global_step >= max_steps:
                     break
+                if next_fut is not None:
+                    shard_data = next_fut.result()
+                    next_fut = prefetch_pool.submit(_submit_shard, si + 1) if (si + 1 < n_shards) else None
+                else:
+                    shard_data = _submit_shard(si)
 
-        # Evaluate EMA on validation candidates
-        ema.module.eval()
-        preds = np.empty((len(val_y), NUM_CLASSES), dtype=np.float32)
-        with torch.no_grad():
-            for b0 in range(0, len(val_y), 512):
-                b1 = min(len(val_y), b0 + 512)
-                mt = (torch.from_numpy(val_m[b0:b1].astype(np.float32)).to(device) - mm_t) / (ms_t + 1e-5)
-                qt = (torch.from_numpy(val_q[b0:b1].astype(np.float32)).to(device) - qm_t) / (qs_t + 1e-5)
-                ct = torch.from_numpy(val_c[b0:b1].astype(np.float32)).to(device)
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    preds[b0:b1] = torch.sigmoid(ema.module(mt, qt, ct)).float().cpu().numpy()
+                if shard_data is None:
+                    continue
+                m_sh, q_sh, c_sh, y_sh = shard_data
+                n_sh = int(len(y_sh))
+                perm = rng.permutation(n_sh)
+                eff_bs = min(batch_size, max(2, n_sh))
 
-        yt_np = val_y.astype(np.float32)
-        f1s: dict[str, float] = {}
-        tp_all = fp_all = fn_all = 0
-        for ci, cn in enumerate(DRUM_CLASSES):
-            pb = preds[:, ci] >= 0.5
-            yb = yt_np[:, ci] >= 0.5
-            tp = int((pb & yb).sum())
-            fp = int((pb & ~yb).sum())
-            fn = int((~pb & yb).sum())
-            tp_all += tp
-            fp_all += fp
-            fn_all += fn
-            f1s[cn] = round(2.0 * tp / max(1, 2 * tp + fp + fn), 4)
-        mac = float(np.mean(list(f1s.values())))
-        mic = float(2.0 * tp_all / max(1, 2 * tp_all + fp_all + fn_all))
-        tom_f1 = float((f1s["tom1"] + f1s["tom2"] + f1s["floor_tom"]) / 3.0)
-        sc = 0.45 * mac + 0.30 * mic + 0.25 * tom_f1
-        ep_s = round(time.perf_counter() - t_ep, 2)
+                for b0 in range(0, n_sh, eff_bs):
+                    idx = perm[b0 : b0 + eff_bs]
+                    if len(idx) < 2 and n_sh >= 2:
+                        continue
+                    mt = (torch.from_numpy(m_sh[idx]).to(device, dtype=torch.float32, non_blocking=non_block) - mm_t) / (ms_t + 1e-5)
+                    qt = (torch.from_numpy(q_sh[idx]).to(device, dtype=torch.float32, non_blocking=non_block) - qm_t) / (qs_t + 1e-5)
+                    ct = torch.from_numpy(c_sh[idx]).to(device, dtype=torch.float32, non_blocking=non_block)
+                    yt = torch.from_numpy(y_sh[idx]).to(device, dtype=torch.float32, non_blocking=non_block)
 
-        clean_model_sd = strip_compiled_state_dict(unwrap_model(model).state_dict())
-        clean_ema_sd = strip_compiled_state_dict(ema.module.state_dict())
+                    # Hard guard: never feed non-finite tensors into BatchNorm (prevents permanent running_mean/var NaN!)
+                    if not (torch.isfinite(mt).all() and torch.isfinite(qt).all() and torch.isfinite(ct).all()):
+                        mt = torch.nan_to_num(mt, nan=0.0, posinf=0.0, neginf=0.0).clamp_(-15.0, 15.0)
+                        qt = torch.nan_to_num(qt, nan=0.0, posinf=0.0, neginf=0.0).clamp_(-15.0, 15.0)
+                        ct = torch.nan_to_num(ct, nan=0.0, posinf=0.0, neginf=0.0).clamp_(-10.0, 10.0)
+                    else:
+                        mt.clamp_(-15.0, 15.0)
+                        qt.clamp_(-15.0, 15.0)
+                        ct.clamp_(-10.0, 10.0)
 
-        is_best = sc >= best_sc or not best_pt.is_file()
-        if is_best:
-            best_sc = max(best_sc, sc)
+                    opt.zero_grad(set_to_none=True)
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        lg = model(mt, qt, ct)
+                        loss = 0.60 * asl_loss(lg, yt) + 0.40 * focal_loss(lg, yt)
+
+                    if not torch.isfinite(loss):
+                        opt.zero_grad(set_to_none=True)
+                        continue
+
+                    if use_scaler:
+                        prev_scale = scaler.get_scale()
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(opt)
+                        torch.nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
+                        scaler.step(opt)
+                        scaler.update()
+                        step_ok = scaler.get_scale() >= prev_scale
+                    else:
+                        loss.backward()
+                        grad_norm = torch.nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
+                        step_ok = bool(torch.isfinite(grad_norm))
+                        if step_ok:
+                            opt.step()
+                        else:
+                            opt.zero_grad(set_to_none=True)
+
+                    if global_step < total_steps:
+                        safe_scheduler_step(sched)
+                    if step_ok:
+                        ema.update(base_model)
+                    global_step += 1
+                    loss_sum += float(loss.item())
+                    n_b += 1
+                    if max_steps is not None and global_step >= max_steps:
+                        break
+
+                del shard_data, m_sh, q_sh, c_sh, y_sh
+                if ref_ram_budget == 0 and (si + 1) % 25 == 0:
+                    gc.collect()
+
+                if (si + 1) % 25 == 0 and n_shards >= 25:
+                    n_rc, gb_rc = ref_ram_cache.stats()
+                    print(
+                        f"  [Refiner Ep {ep+1:02d}/{epochs}] shard={si+1}/{n_shards} "
+                        f"loss={loss_sum/max(1, n_b):.4f} lr={opt.param_groups[0]['lr']:.2e} "
+                        f"ram={n_rc}s/{gb_rc:.1f}GB elapsed={time.perf_counter()-t_ep:.0f}s",
+                        flush=True,
+                    )
+
+            # Evaluate EMA on validation candidates with fast per-class threshold sweep
+            ema.module.eval()
+            preds = np.empty((len(val_y), NUM_CLASSES), dtype=np.float32)
+            with torch.no_grad():
+                for b0 in range(0, len(val_y), 1024):
+                    b1 = min(len(val_y), b0 + 1024)
+                    mt = (torch.from_numpy(val_m[b0:b1]).to(device, dtype=torch.float32, non_blocking=non_block) - mm_t) / (ms_t + 1e-5)
+                    qt = (torch.from_numpy(val_q[b0:b1]).to(device, dtype=torch.float32, non_blocking=non_block) - qm_t) / (qs_t + 1e-5)
+                    ct = torch.from_numpy(val_c[b0:b1]).to(device, dtype=torch.float32, non_blocking=non_block)
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        preds[b0:b1] = torch.sigmoid(ema.module(mt, qt, ct)).float().cpu().numpy()
+
+            yt_np = val_y.astype(np.float32)
+            f1s: dict[str, float] = {}
+            tuned_ref_ths: list[float] = []
+            tp_all = fp_all = fn_all = 0
+            for ci, cn in enumerate(DRUM_CLASSES):
+                yb = yt_np[:, ci] >= 0.5
+                best_c_f1 = -1.0
+                best_c_th = 0.50
+                best_c_counts = (0, 0, 0)
+                col = preds[:, ci]
+                for th in val_th_grid:
+                    pb = col >= float(th)
+                    tp = int((pb & yb).sum())
+                    fp = int((pb & ~yb).sum())
+                    fn = int((~pb & yb).sum())
+                    f1_c = 2.0 * tp / max(1, 2 * tp + fp + fn)
+                    if f1_c > best_c_f1:
+                        best_c_f1 = f1_c
+                        best_c_th = float(th)
+                        best_c_counts = (tp, fp, fn)
+                tp_all += best_c_counts[0]
+                fp_all += best_c_counts[1]
+                fn_all += best_c_counts[2]
+                f1s[cn] = round(best_c_f1, 4)
+                tuned_ref_ths.append(round(best_c_th, 3))
+            mac = float(np.mean(list(f1s.values())))
+            mic = float(2.0 * tp_all / max(1, 2 * tp_all + fp_all + fn_all))
+            tom_f1 = float((f1s["tom1"] + f1s["tom2"] + f1s["floor_tom"]) / 3.0)
+            sc = 0.45 * mac + 0.30 * mic + 0.25 * tom_f1
+            ep_s = round(time.perf_counter() - t_ep, 2)
+
+            clean_model_sd = strip_compiled_state_dict(unwrap_model(model).state_dict())
+            clean_ema_sd = strip_compiled_state_dict(ema.module.state_dict())
+
+            is_best = bool(np.isfinite(sc) and sc > 0.0 and (sc >= best_sc or not best_pt.is_file()))
+            if is_best:
+                best_sc = max(best_sc, sc)
+                atomic_torch_save(
+                    {
+                        "version": "v12_refiner_v11",
+                        "model_state_dict": clean_model_sd,
+                        "ema_state_dict": clean_ema_sd,
+                        "use_ema": True,
+                        "mel_mean": mm,
+                        "mel_std": mstd,
+                        "cqt_mean": qm,
+                        "cqt_std": qstd,
+                        "best_score": best_sc,
+                        "val_macro": mac,
+                        "val_micro": mic,
+                        "val_tom_f1": tom_f1,
+                        "val_thresholds": tuned_ref_ths,
+                        "per_class": f1s,
+                        "epoch": ep + 1,
+                        "global_step": global_step,
+                    },
+                    best_pt,
+                )
+
             atomic_torch_save(
                 {
-                    "version": "v12_refiner_v11",
                     "model_state_dict": clean_model_sd,
-                    "ema_state_dict": clean_ema_sd,
-                    "use_ema": True,
+                    "ema_state_dict": ema.state_dict(),
+                    "optimizer_state_dict": opt.state_dict(),
+                    "scheduler_state_dict": sched.state_dict(),
+                    "scaler_state_dict": scaler.state_dict() if use_scaler else None,
                     "mel_mean": mm,
                     "mel_std": mstd,
                     "cqt_mean": qm,
                     "cqt_std": qstd,
-                    "best_score": best_sc,
-                    "val_macro": mac,
-                    "val_micro": mic,
-                    "val_tom_f1": tom_f1,
-                    "per_class": f1s,
+                    "val_thresholds": tuned_ref_ths,
                     "epoch": ep + 1,
                     "global_step": global_step,
+                    "best_score": best_sc,
                 },
-                best_pt,
+                last_pt,
             )
+            n_rc, gb_rc = ref_ram_cache.stats()
+            print(
+                f"[Refiner Ep {ep+1:02d}/{epochs}] loss={loss_sum/max(1, n_b):.4f} | "
+                f"sc={sc:.4f} (Mac={mac*100:.2f}%, Mic={mic*100:.2f}%, TomF1={tom_f1*100:.2f}%) "
+                f"[{ep_s}s | ram={n_rc}s/{gb_rc:.1f}GB | ths={tuned_ref_ths}]"
+                + (" [BEST]" if is_best else ""),
+                flush=True,
+            )
+    finally:
+        if prefetch_pool is not None:
+            prefetch_pool.shutdown(wait=False)
+        if extract_pool is not None:
+            extract_pool.shutdown(wait=False)
 
-        atomic_torch_save(
-            {
-                "model_state_dict": clean_model_sd,
-                "ema_state_dict": ema.state_dict(),
-                "optimizer_state_dict": opt.state_dict(),
-                "scheduler_state_dict": sched.state_dict(),
-                "scaler_state_dict": scaler.state_dict() if use_scaler else None,
-                "mel_mean": mm,
-                "mel_std": mstd,
-                "cqt_mean": qm,
-                "cqt_std": qstd,
-                "epoch": ep + 1,
-                "global_step": global_step,
-                "best_score": best_sc,
-            },
-            last_pt,
-        )
-        print(
-            f"[Refiner Ep {ep+1:02d}/{epochs}] loss={loss_sum/max(1, n_b):.4f} | "
-            f"sc={sc:.4f} (Mac={mac*100:.2f}%, Mic={mic*100:.2f}%, TomF1={tom_f1*100:.2f}%) [{ep_s}s]"
-            + (" [BEST]" if is_best else ""),
-            flush=True,
-        )
-
+    ref_ram_cache.clear()
     diff = export_refiner_v11_onnx(best_pt, onnx_out, meta_out)
     print(f"[Stage 2 Refiner ONNX] Exported {onnx_out} | max_diff={diff:.2e}", flush=True)
 

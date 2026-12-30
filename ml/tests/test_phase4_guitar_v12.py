@@ -214,7 +214,12 @@ def test_best_of_n_8_and_verifier_scoring() -> None:
     peaks = np.flatnonzero(ctx.peaks)
     assert len(peaks) >= 8
     good = [SlotNote(int(s), (0, 1, 2, 3, 4, 3, 2)[i % 7]) for i, s in enumerate(peaks)]
-    bad = [SlotNote(int(s) + 5 - (s % 3), 12 if i % 2 else 11) for i, s in enumerate(peaks[::1])]  # off peaks, triads/awkward fast
+    # Off-peak rapid alternating triads (<0.08s chord jump + flag on chord = genuinely unplayable)
+    bad = []
+    for i, s in enumerate(peaks[::1]):
+        st_slot = max(0, min(grid.n_slots - 2, int(s) + 5 - (s % 3)))
+        bad.append(SlotNote(st_slot, 12 if i % 2 else 13))
+        bad.append(SlotNote(st_slot + 1, 14 if i % 2 else 11))
     ref = RiffRef(tokens=[], notes=good, sim=0.95, rho=1.0)
     s_good = score_candidate(0, good, ctx, ref)
     s_bad = score_candidate(1, bad, ctx, ref)

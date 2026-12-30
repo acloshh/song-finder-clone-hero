@@ -309,6 +309,11 @@ def load_drums_conformer_v11(ckpt_path: Path = V11_CONF_CKPT, device: str = "cpu
         else:
             sd["class_temperatures"] = torch.ones(NUM_CLASSES, dtype=torch.float32)
     model.load_state_dict(sd, strict=True)
+    raw_ths = ck.get("val_thresholds")
+    if isinstance(raw_ths, (list, tuple)) and len(raw_ths) == NUM_CLASSES:
+        model.val_thresholds = [float(x) for x in raw_ths]
+    else:
+        model.val_thresholds = None
     model.to(device).eval()
     return model
 
@@ -326,6 +331,7 @@ def infer_drums_conformer_v11_probs(
     temperatures: Optional[Sequence[float] | np.ndarray] = None,
     apply_temperature: bool = True,
     return_logits: bool = False,
+    window_batch_size: Optional[int] = None,
 ) -> np.ndarray:
     """Overlap-windowed 100-FPS inference on (7, T, 128) + optional (3, T, 96) -> (T, 8) float32 probs (or logits)."""
     dev = device or get_torch_device_str()
@@ -358,21 +364,44 @@ def infer_drums_conformer_v11_probs(
     if temperatures is not None:
         t_override = torch.as_tensor(temperatures, dtype=torch.float32, device=dev).view(1, 1, NUM_CLASSES).clamp(min=0.05)
 
-    try:
-        for st in starts:
-            en = min(total_t, st + seg_frames)
-            seg = x_all[:, :, st:en]
-            alen = seg.shape[-1]
-            if alen < seg_frames:
-                seg = np.pad(seg, ((0, 0), (0, 0), (0, seg_frames - alen)), mode="edge")
-            inp = torch.from_numpy(np.ascontiguousarray(seg)).unsqueeze(0).to(dev)
+    if window_batch_size is None:
+        if dev == "cuda":
+            try:
+                vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+                w_bs = 16 if vram_gb >= 16.0 else 8
+            except Exception:
+                w_bs = 4
+        else:
+            w_bs = 1
+    else:
+        w_bs = max(1, int(window_batch_size))
 
-            q_inp = None
-            if q_all is not None:
-                qseg = q_all[:, :, st:en]
-                if qseg.shape[-1] < seg_frames:
-                    qseg = np.pad(qseg, ((0, 0), (0, 0), (0, seg_frames - qseg.shape[-1])), mode="edge")
-                q_inp = torch.from_numpy(np.ascontiguousarray(qseg)).unsqueeze(0).to(dev)
+    try:
+        for bi in range(0, len(starts), w_bs):
+            b_starts = starts[bi : bi + w_bs]
+            x_segs = []
+            q_segs = [] if q_all is not None else None
+            alens = []
+            for st in b_starts:
+                en = min(total_t, st + seg_frames)
+                seg = x_all[:, :, st:en]
+                alen = seg.shape[-1]
+                alens.append(alen)
+                if alen < seg_frames:
+                    seg = np.pad(seg, ((0, 0), (0, 0), (0, seg_frames - alen)), mode="edge")
+                x_segs.append(seg)
+                if q_segs is not None:
+                    qseg = q_all[:, :, st:en]
+                    if qseg.shape[-1] < seg_frames:
+                        qseg = np.pad(qseg, ((0, 0), (0, 0), (0, seg_frames - qseg.shape[-1])), mode="edge")
+                    q_segs.append(qseg)
+
+            inp = torch.from_numpy(np.ascontiguousarray(np.stack(x_segs, axis=0))).to(dev)
+            q_inp = (
+                torch.from_numpy(np.ascontiguousarray(np.stack(q_segs, axis=0))).to(dev)
+                if q_segs is not None
+                else None
+            )
 
             if dev == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.float16):
@@ -382,7 +411,7 @@ def infer_drums_conformer_v11_probs(
 
             lg = out["mc_onset_logits"].float()
             if return_logits:
-                val = lg.squeeze(0).cpu().numpy()[:alen]
+                vals = lg.cpu().numpy()
             else:
                 if t_override is not None:
                     p_t = torch.sigmoid(lg / t_override)
@@ -391,15 +420,19 @@ def infer_drums_conformer_v11_probs(
                     p_t = torch.sigmoid(lg / tm)
                 else:
                     p_t = torch.sigmoid(lg)
-                val = p_t.squeeze(0).cpu().numpy()[:alen]
+                vals = p_t.cpu().numpy()
 
-            w = win[:alen]
-            if st == 0:
-                w = np.ones(alen, dtype=np.float32) if total_t <= seg_frames else np.where(np.arange(alen) < seg_frames // 2, 1.0, w)
-            if en == total_t and total_t > seg_frames:
-                w = np.where(np.arange(alen) >= alen // 2, 1.0, w)
-            acc[st:en] += val * w[:, None]
-            w_sum[st:en] += w
+            for k, st in enumerate(b_starts):
+                alen = alens[k]
+                en = st + alen
+                val = vals[k, :alen]
+                w = win[:alen]
+                if st == 0:
+                    w = np.ones(alen, dtype=np.float32) if total_t <= seg_frames else np.where(np.arange(alen) < seg_frames // 2, 1.0, w)
+                if en == total_t and total_t > seg_frames:
+                    w = np.where(np.arange(alen) >= alen // 2, 1.0, w)
+                acc[st:en] += val * w[:, None]
+                w_sum[st:en] += w
     finally:
         if own and model is not None:
             model.to("cpu")

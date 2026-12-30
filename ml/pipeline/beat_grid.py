@@ -10,6 +10,7 @@ import numpy as np
 from scipy.ndimage import uniform_filter1d
 
 from config import FPS, HOP_LENGTH, SAMPLE_RATE
+from metrics import pick_peaks
 from pipeline.audio_io import RES
 
 log = logging.getLogger("pipeline.beat_grid")
@@ -26,12 +27,55 @@ def _build_steady_beats(t_0: float, dt_exact: float, duration: float) -> list[fl
     else:
         beats = [0.0]
         t = t_anchor
-    while t < duration + dt_exact:
-        beats.append(float(t))
+    while t < duration + 2.0 * dt_exact:
+        beats.append(float(round(t, 6)))
         t += dt_exact
     if len(beats) < 2:
         beats = [0.0, dt_exact]
     return beats
+
+
+def ensure_beats_start_at_zero(
+    beats: list[float],
+    downbeat_p: int = 0,
+    time_sig: int = 4,
+) -> tuple[list[float], int]:
+    """Guarantee beats[0] == 0.0 (required by render_chart_text Offset=0) without shifting musical beats."""
+    ts = max(1, int(time_sig))
+    db = int(downbeat_p) % ts
+    if not beats:
+        return [0.0, 0.5], 0
+
+    arr = [float(b) for b in beats]
+    # Drop any negative timestamps while preserving downbeat alignment
+    n_neg = 0
+    while len(arr) > 2 and arr[0] < -1e-6:
+        arr.pop(0)
+        n_neg += 1
+    if n_neg:
+        db = (db - n_neg) % ts
+
+    if arr[0] <= 1e-6:
+        arr[0] = 0.0
+        return arr, db
+
+    dt0 = float(arr[1] - arr[0]) if len(arr) >= 2 and (arr[1] - arr[0]) > 0.05 else 0.5
+    # If beats[0] is more than a full beat past 0.0, step backward by dt0 first
+    while arr[0] - dt0 > 0.015:
+        arr.insert(0, float(round(arr[0] - dt0, 6)))
+        db = (db + 1) % ts
+
+    if arr[0] <= 0.015:
+        arr[0] = 0.0
+    elif arr[0] < max(0.15, 0.25 * dt0):
+        # Absorb tiny lead-in into beat 0->1 so beats[1:] keep exact timestamps without >400 BPM spike
+        arr[0] = 0.0
+    else:
+        # Insert a clean lead-in beat [0.0 -> arr[0]]; tick 192 lands at original arr[0] with 0 ms error
+        arr.insert(0, 0.0)
+        db = (db + 1) % ts
+
+    return arr, db
 
 
 def _best_phase_for_dt(env: np.ndarray, dt_exact: float, duration: float, fps: float) -> float:
@@ -432,15 +476,7 @@ def estimate_smart_beat_grid(
     med_err = float(np.median(rem_beat))
     p80_err = float(np.percentile(rem_beat, 80))
     if med_err <= 0.015 and p80_err <= 0.024 and float(np.percentile(rem_beat, 90)) <= 0.030:
-        t_start = best_t0
-        while t_start - period >= 0.0:
-            t_start -= period
-        beats_c: list[float] = []
-        k = 0
-        while t_start + k * period <= duration + 2.0 * period:
-            beats_c.append(float(t_start + k * period))
-            k += 1
-        return beats_c, best_bpm, True
+        return _build_steady_beats(best_t0, period, duration), best_bpm, True
 
     return beats_el, bpm_el, False
 

@@ -371,6 +371,52 @@ def test_min_gap_frames_and_dynamic_fast_suppression() -> None:
     assert len(kick_slow) == 1 and abs(kick_slow[0] - 1.00) < 1e-6
 
 
+def test_v12_anti_ghost_snare_and_kick_gates() -> None:
+    from pipeline.drums_pipeline import V12_DRUM_DECODER_CFG, get_drum_decoder_cfg, probs_to_hits
+
+    assert get_drum_decoder_cfg("v12_clean")["kick_companion_rescue"] is False
+    assert V12_DRUM_DECODER_CFG["snare_silence_gate"] > 0.0
+    assert V12_DRUM_DECODER_CFG["snare_kick_bleed_gate"] > 0.0
+    assert V12_DRUM_DECODER_CFG["snare_ghost_burst_gate"] > 0.0
+    assert V12_DRUM_DECODER_CFG["kick_silence_gate"] > 0.0
+
+    T = 400
+    probs = np.zeros((T, 8), dtype=np.float32)
+    ds = {k: np.zeros(T, dtype=np.float32) for k in ("kick", "snare", "toms", "hh", "ride", "crash")}
+
+    # Case 1: -24 dB ghost snare at f=50 (p=0.62, e_sn=0.02) -> MUST be suppressed
+    probs[50, 1] = 0.62
+    ds["snare"][50] = 0.02
+
+    # Case 2: Kick-bleed fake snare at f=100 (strong kick p=0.92 e_kk=0.95, weak snare p=0.64 e_sn=0.07) -> kick kept, fake snare suppressed
+    probs[100, 0] = 0.92
+    ds["kick"][100] = 0.95
+    probs[100, 1] = 0.64
+    ds["snare"][100] = 0.07
+
+    # Case 3: Ghost echo at f=150 (e_sn=0.10) right before real loud snare at f=158 (80ms later, e_sn=0.92) -> only f=158 kept
+    probs[150, 1] = 0.60
+    ds["snare"][150] = 0.10
+    probs[158, 1] = 0.88
+    ds["snare"][158] = 0.92
+
+    # Case 4: Genuine rapid snare double/roll at f=220, 224, 228 (all with real snare energy e_sn=0.85) -> ALL 3 preserved!
+    for f in (220, 224, 228):
+        probs[f, 1] = 0.72
+        ds["snare"][f] = 0.85
+
+    # Case 5: Ghost kick at f=300 (p=0.58, e_kk=0.01) -> suppressed
+    probs[300, 0] = 0.58
+    ds["kick"][300] = 0.01
+
+    hits = probs_to_hits(probs, [0.50] * 8, drumsep_envs=ds, bpm=193.0, **V12_DRUM_DECODER_CFG)
+    sn_frames = [int(round(h["t"] * 100)) for h in hits if h["cls"] == "snare"]
+    kk_frames = [int(round(h["t"] * 100)) for h in hits if h["cls"] == "kick"]
+
+    assert sn_frames == [158, 220, 224, 228], f"Unexpected snare frames after V12 anti-ghost gates: {sn_frames}"
+    assert kk_frames == [100], f"Unexpected kick frames after V12 anti-ghost gates: {kk_frames}"
+
+
 if __name__ == "__main__":
     test_code_hygiene_phase3()
     test_v12_clean_pipeline_prunes_legacy_models()
@@ -379,4 +425,5 @@ if __name__ == "__main__":
     test_asymmetric_loss_easy_vs_hard_negatives()
     test_temperature_scaling_calibration()
     test_min_gap_frames_and_dynamic_fast_suppression()
-    print("PHASE 3 VERIFICATION: ALL 7 TESTS PASSED!", flush=True)
+    test_v12_anti_ghost_snare_and_kick_gates()
+    print("PHASE 3 VERIFICATION: ALL 8 TESTS PASSED!", flush=True)

@@ -254,11 +254,12 @@ def song_artifact_status(
     cache_dir: Path,
     *,
     require_ymt3: bool = True,
+    mode: str = "both",
 ) -> dict[str, bool]:
     """Return per-artifact completion booleans for strict per-song auto-resume."""
     sid = entry["id"]
-    want_drums = bool(entry.get("has_valid_drums", False))
-    want_guitar = bool(entry.get("has_valid_guitar", False))
+    want_drums = (mode in ("both", "drums")) and bool(entry.get("has_valid_drums", False))
+    want_guitar = (mode in ("both", "guitar")) and bool(entry.get("has_valid_guitar", False))
 
     drums_ok = (not want_drums) or _is_valid_npz(
         cache_dir / "drums" / f"{sid}.npz",
@@ -378,6 +379,7 @@ def _save_drums_feature_npz(
     *,
     tier: str,
     is_clean_stem: bool,
+    compressed_npz: bool = False,
 ) -> dict[str, Any]:
     f7 = compute_drums_v4_features(drums_stereo, ds_parts, sr=SAMPLE_RATE)
     n_frames = int(f7.shape[1])
@@ -413,8 +415,73 @@ def _save_drums_feature_npz(
         b_mel = compute_log_mel(bleed_mono.astype(np.float32), sr=SAMPLE_RATE).T  # (128, T_b)
         payload["bleed_mel"] = b_mel.astype(np.float16)
 
-    atomic_save_npz(out_path, **payload)
+    # Free ~560 MB of raw float32 stems before zlib compression so async CPU threads stay lean in RAM
+    del drums_stereo, ds_parts, bleed_mono, f7, tom_cqt, ds_envs
+    atomic_save_npz(out_path, compressed=compressed_npz, **payload)
     return {"n_frames": n_frames, "n_events": int(len(ev_f_v)), "has_drumsep": has_ds}
+
+
+class _BoundedAsyncDrumsSaver:
+    """Runs CPU Mel/CQT/zlib-NPZ saves in background threads while the GPU separates the next song."""
+
+    def __init__(self, max_workers: int, failed_map: dict[str, str], failed_path: Path, tag: str) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        self.max_workers = max(0, int(max_workers))
+        self.max_inflight = max(2, self.max_workers)
+        self.failed_map = failed_map
+        self.failed_path = failed_path
+        self.tag = tag
+        self._lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=self.max_workers) if self.max_workers > 0 else None
+        self._inflight: dict[Any, str] = {}
+        self.succeeded_ids: set[str] = set()
+        self.failed_ids: set[str] = set()
+
+    def _collect_done(self, done_futs) -> None:
+        for fut in done_futs:
+            sid = self._inflight.pop(fut)
+            try:
+                fut.result()
+                self.succeeded_ids.add(sid)
+            except Exception as exc:
+                log.warning("SKIP [%s] %s: %s", self.tag, sid, exc)
+                with self._lock:
+                    self.failed_map[sid] = f"{self.tag.lower()}: {exc}"[:240]
+                    atomic_write_json(self.failed_map, self.failed_path)
+                self.failed_ids.add(sid)
+
+    def submit(self, sid: str, fn, *args, **kwargs) -> None:
+        if self._pool is None:
+            try:
+                fn(*args, **kwargs)
+                self.succeeded_ids.add(sid)
+            except Exception as exc:
+                log.warning("SKIP [%s] %s: %s", self.tag, sid, exc)
+                self.failed_map[sid] = f"{self.tag.lower()}: {exc}"[:240]
+                atomic_write_json(self.failed_map, self.failed_path)
+                self.failed_ids.add(sid)
+            return
+
+        from concurrent.futures import FIRST_COMPLETED, wait
+
+        while len(self._inflight) >= self.max_inflight:
+            done, _ = wait(list(self._inflight.keys()), return_when=FIRST_COMPLETED)
+            self._collect_done(done)
+        fut = self._pool.submit(fn, *args, **kwargs)
+        self._inflight[fut] = sid
+
+    def drain(self) -> None:
+        if self._pool is None:
+            return
+        from concurrent.futures import wait
+
+        if self._inflight:
+            done, _ = wait(list(self._inflight.keys()))
+            self._collect_done(done)
+        self._pool.shutdown(wait=True)
+        self._pool = None
 
 
 def _save_guitar_feature_npz(
@@ -457,12 +524,16 @@ def _process_separated_mini_batch(
     dry_run: bool,
     failed_map: dict[str, str],
     failed_path: Path,
+    mode: str = "both",
+    compressed_npz: bool = False,
+    cpu_workers: int = 0,
+    keep_drumsep_loaded: bool = False,
 ) -> dict[str, int]:
     """Process a mini-batch of stratified songs via BS-Roformer-SW + Mel-Band Guitar + MDX23C-DrumSep + YourMT3+."""
     stats = {"processed": 0, "skipped": 0, "failed": 0}
     pending: list[tuple[dict[str, Any], dict[str, bool]]] = []
     for entry in mini_batch:
-        st = song_artifact_status(entry, "separated", cache_dir, require_ymt3=True)
+        st = song_artifact_status(entry, "separated", cache_dir, require_ymt3=True, mode=mode)
         if st["all_ok"]:
             stats["skipped"] += 1
         else:
@@ -502,8 +573,10 @@ def _process_separated_mini_batch(
                 mix_fp = stage_dir / f"{sid}_mix.npy"
                 np.save(mix_fp, full_mix)
 
-                need_drums = bool(entry.get("has_valid_drums")) and not art_st["drums_ok"]
-                need_guitar = bool(entry.get("has_valid_guitar")) and (not art_st["guitar_ok"] or not art_st["ymt3_ok"])
+                need_drums = (mode in ("both", "drums")) and bool(entry.get("has_valid_drums")) and not art_st["drums_ok"]
+                need_guitar = (mode in ("both", "guitar")) and bool(entry.get("has_valid_guitar")) and (
+                    not art_st["guitar_ok"] or not art_st["ymt3_ok"]
+                )
 
                 drums_fp: Path | None = None
                 ro_guitar_fp: Path | None = None
@@ -521,12 +594,14 @@ def _process_separated_mini_batch(
                             g_arr = full_mix * 0.5
                         ro_guitar_fp = stage_dir / f"{sid}_ro_guitar.npy"
                         np.save(ro_guitar_fp, g_arr)
-                elif need_drums or need_guitar:
+                elif need_drums or (need_guitar and mode == "both"):
+                    req_single = "drums" if (need_drums and not need_guitar) else None
                     ro_stems = separate_roformer_6s(
                         full_mix,
                         sr=SAMPLE_RATE,
                         overlap=overlap,
                         batch_size=sep_batch_size,
+                        single_stem=req_single,
                         use_autocast=(device == "cuda"),
                     )
                     if ro_stems is None:
@@ -536,9 +611,10 @@ def _process_separated_mini_batch(
                             sr=SAMPLE_RATE,
                             overlap=overlap,
                             batch_size=1,
+                            single_stem=req_single,
                             use_autocast=False,
                         )
-                    if ro_stems is None or "drums" not in ro_stems:
+                    if ro_stems is None or (need_drums and "drums" not in ro_stems):
                         raise RuntimeError("BS-Roformer-SW failed to separate full_mix")
                     if need_drums:
                         drums_fp = stage_dir / f"{sid}_drums.npy"
@@ -569,7 +645,8 @@ def _process_separated_mini_batch(
             gc.collect()
 
         # --- PASS 2: Mel-Band RoFormer Guitar (overlap=2) ---
-        for sid, info in list(staged.items()):
+        if mode in ("both", "guitar"):
+          for sid, info in list(staged.items()):
             entry = info["entry"]
             art_st = info["art_st"]
             if not bool(entry.get("has_valid_guitar")):
@@ -634,7 +711,11 @@ def _process_separated_mini_batch(
             gc.collect()
 
         # --- PASS 3: MDX23C-DrumSep (overlap=2) -> 7-ch DrumSep + 3-ch TomCQT + 6-ch ds_envs ---
-        for sid, info in list(staged.items()):
+        if mode in ("both", "drums"):
+          saver_sep = _BoundedAsyncDrumsSaver(
+              0 if dry_run else cpu_workers, failed_map, failed_path, "Sep/DrumSep"
+          )
+          for sid, info in list(staged.items()):
             entry = info["entry"]
             art_st = info["art_st"]
             if not bool(entry.get("has_valid_drums")) or art_st["drums_ok"]:
@@ -645,6 +726,7 @@ def _process_separated_mini_batch(
                 drums_stereo = np.load(info["drums_fp"]).astype(np.float32, copy=False)
                 full_mix = np.load(info["mix_fp"]).astype(np.float32, copy=False)
                 bleed_mono = _compute_residual_mono(full_mix, drums_stereo)
+                del full_mix
 
                 if dry_run:
                     ds_parts = _dry_run_pseudo_drumsep(drums_stereo)
@@ -669,7 +751,9 @@ def _process_separated_mini_batch(
                         raise RuntimeError("MDX23C-DrumSep failed")
 
                 ev_f, ev_c = _parse_drum_events(info["chart_path"], float(entry.get("delay_sec", 0.0)))
-                _save_drums_feature_npz(
+                saver_sep.submit(
+                    sid,
+                    _save_drums_feature_npz,
                     cache_dir / "drums" / f"{sid}.npz",
                     drums_stereo,
                     ds_parts,
@@ -679,21 +763,27 @@ def _process_separated_mini_batch(
                     entry,
                     tier="separated",
                     is_clean_stem=False,
+                    compressed_npz=compressed_npz,
                 )
-                del drums_stereo, full_mix, bleed_mono, ds_parts
+                del drums_stereo, bleed_mono, ds_parts
             except Exception as exc:
                 log.warning("SKIP [Sep/DrumSep] %s: %s", sid, exc)
                 failed_map[sid] = f"drumsep: {exc}"[:240]
                 atomic_write_json(failed_map, failed_path)
                 staged.pop(sid, None)
                 stats["failed"] += 1
+          saver_sep.drain()
+          for fsid in saver_sep.failed_ids:
+              staged.pop(fsid, None)
+              stats["failed"] += 1
 
-        if not dry_run:
+        if not dry_run and not keep_drumsep_loaded:
             unload_separator_models()
             gc.collect()
 
         # --- PASS 4: YourMT3+ (mandatory for Guitar V12) -> ymt3_cache/<id>.json ---
-        for sid, info in list(staged.items()):
+        if mode in ("both", "guitar"):
+          for sid, info in list(staged.items()):
             entry = info["entry"]
             art_st = info["art_st"]
             if not bool(entry.get("has_valid_guitar")) or art_st["ymt3_ok"]:
@@ -749,12 +839,16 @@ def _process_clean_mini_batch(
     dry_run: bool,
     failed_map: dict[str, str],
     failed_path: Path,
+    mode: str = "both",
+    compressed_npz: bool = False,
+    cpu_workers: int = 0,
+    keep_drumsep_loaded: bool = False,
 ) -> dict[str, int]:
     """Process clean-stem tier directly from original `drums.ogg` & `guitar.ogg` + residual stems + YourMT3+."""
     stats = {"processed": 0, "skipped": 0, "failed": 0}
     pending: list[tuple[dict[str, Any], dict[str, bool]]] = []
     for entry in mini_batch:
-        st = song_artifact_status(entry, "clean_stem", cache_dir, require_ymt3=True)
+        st = song_artifact_status(entry, "clean_stem", cache_dir, require_ymt3=True, mode=mode)
         if st["all_ok"]:
             stats["skipped"] += 1
         else:
@@ -762,13 +856,113 @@ def _process_clean_mini_batch(
     if not pending:
         return stats
 
+    from concurrent.futures import ThreadPoolExecutor
     from pro_separator import separate_drum_parts_drumsep, unload_separator_models
     from yourmt3_transcriber import transcribe_guitar_yourmt3, unload_yourmt3
+
+    # Pre-decode OGG stems + MIDI on 1-2 background threads in drums-only mode so GPU never stalls on I/O
+    def _prefetch_clean_drums(item: tuple[dict[str, Any], dict[str, bool]]):
+        entry, art_st = item
+        sid = entry["id"]
+        files = resolve_song_files(entry, songs_root)
+        chart_path = files["chart_path"]
+        if chart_path is None:
+            raise FileNotFoundError(f"Chart missing for {sid}")
+        if not files["drum_paths"]:
+            raise FileNotFoundError(f"Missing drums stem for {sid}")
+        drums_stereo = load_audio_stereo(files["drum_paths"], target_sr=SAMPLE_RATE)
+        if drums_stereo.shape[1] < SAMPLE_RATE:
+            raise ValueError(f"Drums stem too short for {sid}")
+        if files["other_paths"] or files["guitar_paths"]:
+            bleed_stereo = load_audio_stereo(files["guitar_paths"] + files["other_paths"], target_sr=SAMPLE_RATE)
+            bleed_mono = bleed_stereo.mean(axis=0).astype(np.float32)
+        else:
+            mp = files["full_mix_paths"] or (files["drum_paths"] + files["guitar_paths"] + files["other_paths"])
+            fm = load_audio_stereo(mp, target_sr=SAMPLE_RATE) if mp else np.zeros((2, 0), dtype=np.float32)
+            bleed_mono = _compute_residual_mono(fm, drums_stereo)
+        ev_f, ev_c = _parse_drum_events(chart_path, float(entry.get("delay_sec", 0.0)))
+        return drums_stereo, bleed_mono, ev_f, ev_c
 
     with tempfile.TemporaryDirectory(prefix="v12_clean_stage_") as td:
         stage_dir = Path(td)
         ymt3_queue: list[tuple[dict[str, Any], Path]] = []
         succeeded: set[str] = set()
+        saver_clean = _BoundedAsyncDrumsSaver(
+            0 if dry_run else cpu_workers, failed_map, failed_path, "Clean/Drums"
+        )
+
+        # Fast pipelined path for `--mode drums` (overlap OGG decode + GPU DrumSep + multi-thread CPU NPZ save!)
+        if mode == "drums":
+            pf_pool = ThreadPoolExecutor(max_workers=2) if (not dry_run and cpu_workers > 0) else None
+            pf_futs: dict[int, Any] = {}
+            try:
+                if pf_pool is not None:
+                    for k in range(min(2, len(pending))):
+                        pf_futs[k] = pf_pool.submit(_prefetch_clean_drums, pending[k])
+                for idx_p, (entry, art_st) in enumerate(pending):
+                    sid = entry["id"]
+                    if pf_pool is not None and (idx_p + 2) < len(pending):
+                        pf_futs[idx_p + 2] = pf_pool.submit(_prefetch_clean_drums, pending[idx_p + 2])
+                    if not bool(entry.get("has_valid_drums")) or art_st["drums_ok"]:
+                        pf_futs.pop(idx_p, None)
+                        succeeded.add(sid)
+                        continue
+                    try:
+                        if idx_p in pf_futs:
+                            drums_stereo, bleed_mono, ev_f, ev_c = pf_futs.pop(idx_p).result()
+                        else:
+                            drums_stereo, bleed_mono, ev_f, ev_c = _prefetch_clean_drums((entry, art_st))
+                        ds_parts: dict[str, np.ndarray] | None = None
+                        if dry_run:
+                            ds_parts = _dry_run_pseudo_drumsep(drums_stereo) if clean_run_drumsep else None
+                        elif clean_run_drumsep:
+                            ds_parts = separate_drum_parts_drumsep(
+                                drums_stereo,
+                                sr=SAMPLE_RATE,
+                                overlap=overlap,
+                                batch_size=sep_batch_size,
+                                use_autocast=(device == "cuda"),
+                            )
+                            if ds_parts is None:
+                                unload_separator_models("drumsep")
+                                ds_parts = separate_drum_parts_drumsep(
+                                    drums_stereo,
+                                    sr=SAMPLE_RATE,
+                                    overlap=overlap,
+                                    batch_size=1,
+                                    use_autocast=False,
+                                )
+                        saver_clean.submit(
+                            sid,
+                            _save_drums_feature_npz,
+                            cache_dir / "drums" / f"{sid}.npz",
+                            drums_stereo,
+                            ds_parts,
+                            bleed_mono,
+                            ev_f,
+                            ev_c,
+                            entry,
+                            tier="clean_stem",
+                            is_clean_stem=True,
+                            compressed_npz=compressed_npz,
+                        )
+                        del drums_stereo, bleed_mono, ds_parts
+                    except Exception as exc:
+                        log.warning("SKIP [Clean] %s: %s", sid, exc)
+                        failed_map[sid] = f"clean: {exc}"[:240]
+                        atomic_write_json(failed_map, failed_path)
+                        stats["failed"] += 1
+            finally:
+                if pf_pool is not None:
+                    pf_pool.shutdown(wait=False)
+            saver_clean.drain()
+            succeeded.update(saver_clean.succeeded_ids)
+            stats["failed"] += len(saver_clean.failed_ids)
+            if not dry_run and clean_run_drumsep and not keep_drumsep_loaded:
+                unload_separator_models()
+                gc.collect()
+            stats["processed"] = len(succeeded)
+            return stats
 
         # --- PASS 1: Drums (optional fast DrumSep on isolated drums.ogg) + Guitar features + Residuals ---
         for entry, art_st in pending:
@@ -789,7 +983,7 @@ def _process_clean_mini_batch(
                     return full_mix
 
                 # 1A. Clean Drums features + non-drums residual bleed
-                if bool(entry.get("has_valid_drums")) and not art_st["drums_ok"]:
+                if (mode in ("both", "drums")) and bool(entry.get("has_valid_drums")) and not art_st["drums_ok"]:
                     if not files["drum_paths"]:
                         raise FileNotFoundError(f"Missing drums stem for {sid}")
                     drums_stereo = load_audio_stereo(files["drum_paths"], target_sr=SAMPLE_RATE)
@@ -802,7 +996,7 @@ def _process_clean_mini_batch(
                     else:
                         bleed_mono = _compute_residual_mono(_get_full_mix(), drums_stereo)
 
-                    if bleed_mono.size >= SAMPLE_RATE // 4:
+                    if mode == "both" and bleed_mono.size >= SAMPLE_RATE // 4:
                         write_audio_ogg(
                             bleed_mono,
                             cache_dir / "residuals" / f"{sid}_non_drums.ogg",
@@ -842,11 +1036,14 @@ def _process_clean_mini_batch(
                         entry,
                         tier="clean_stem",
                         is_clean_stem=True,
+                        compressed_npz=compressed_npz,
                     )
                     del drums_stereo, bleed_mono, ds_parts
 
                 # 1B. Clean Guitar features + non-guitar residual bleed
-                if bool(entry.get("has_valid_guitar")) and (not art_st["guitar_ok"] or not art_st["ymt3_ok"]):
+                if (mode in ("both", "guitar")) and bool(entry.get("has_valid_guitar")) and (
+                    not art_st["guitar_ok"] or not art_st["ymt3_ok"]
+                ):
                     if not files["guitar_paths"]:
                         raise FileNotFoundError(f"Missing guitar stem for {sid}")
                     guitar_stereo = load_audio_stereo(files["guitar_paths"], target_sr=SAMPLE_RATE)
@@ -943,6 +1140,10 @@ def prepare_cloud_cache(
     sep_batch_size: int = 2,
     ymt3_bsz: int = 16,
     clean_run_drumsep: bool = True,
+    mode: str = "both",
+    compressed_npz: bool = False,
+    only_present_songs: bool = False,
+    cpu_workers: int = -1,
     max_songs: int | None = None,
     retry_failed: bool = False,
     recompute_plan: bool = False,
@@ -951,12 +1152,16 @@ def prepare_cloud_cache(
 ) -> dict[str, Any]:
     """Run hybrid cache preparation with strict per-song auto-resume."""
     t0 = time.perf_counter()
+    if mode not in ("both", "drums", "guitar"):
+        raise ValueError(f"Unsupported mode: {mode!r} (expected both, drums, or guitar)")
     cache_dir = Path(cache_dir)
     for sub in ("drums", "guitar", "guitar_sep", "residuals", "ymt3_cache"):
         (cache_dir / sub).mkdir(parents=True, exist_ok=True)
 
     device = "cpu" if dry_run else ("cuda" if __import__("torch").cuda.is_available() else "cpu")
     hw = configure_cuda_speed(device)
+    if cpu_workers < 0:
+        cpu_workers = 0 if dry_run else min(6, max(2, (os.cpu_count() or 4) - 2))
 
     catalog = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
     splits_doc = json.loads(Path(splits_path).read_text(encoding="utf-8"))
@@ -987,6 +1192,12 @@ def prepare_cloud_cache(
 
     sep_entries = [by_id[sid] for sid in plan["separated_ids"] if sid in by_id and sid not in failed_map]
     clean_entries = [by_id[sid] for sid in plan["clean_ids"] if sid in by_id and sid not in failed_map]
+    if only_present_songs:
+        sr_path = Path(songs_root)
+        def _is_present(e: dict[str, Any]) -> bool:
+            return (sr_path / e["id"]).is_dir() or (sr_path / e.get("rel_song_dir", "")).is_dir()
+        sep_entries = [e for e in sep_entries if _is_present(e)]
+        clean_entries = [e for e in clean_entries if _is_present(e)]
 
     if max_songs is not None and max_songs > 0:
         half = max(1, max_songs // 2)
@@ -998,14 +1209,15 @@ def prepare_cloud_cache(
     tot_failed = 0
 
     print(
-        f"[V12 Cloud Cache] device={hw['gpu_name']} | dry_run={dry_run} | "
-        f"sep_tier={len(sep_entries)} | clean_tier={len(clean_entries)} | overlap={overlap}",
+        f"[V12 Cloud Cache] device={hw['gpu_name']} | mode={mode} | dry_run={dry_run} | "
+        f"sep_tier={len(sep_entries)} | clean_tier={len(clean_entries)} | overlap={overlap} | cpu_workers={cpu_workers}",
         flush=True,
     )
 
     # 1. Process separated tier
     for i in range(0, len(sep_entries), max(1, int(mini_batch))):
         mb = sep_entries[i : i + max(1, int(mini_batch))]
+        is_last_sep = (i + len(mb)) >= len(sep_entries)
         st = _process_separated_mini_batch(
             mb,
             songs_root,
@@ -1017,6 +1229,10 @@ def prepare_cloud_cache(
             dry_run=dry_run,
             failed_map=failed_map,
             failed_path=failed_path,
+            mode=mode,
+            compressed_npz=compressed_npz,
+            cpu_workers=cpu_workers,
+            keep_drumsep_loaded=(mode == "drums" and is_last_sep and bool(clean_entries)),
         )
         tot_processed += st["processed"]
         tot_skipped += st["skipped"]
@@ -1029,9 +1245,10 @@ def prepare_cloud_cache(
                 flush=True,
             )
 
-    # 2. Process clean-stem tier
+    # 2. Process clean-stem tier (keep MDX23C-DrumSep resident across mini-batches in drums-only mode!)
     for i in range(0, len(clean_entries), max(1, int(mini_batch))):
         mb = clean_entries[i : i + max(1, int(mini_batch))]
+        is_last_clean = (i + len(mb)) >= len(clean_entries)
         st = _process_clean_mini_batch(
             mb,
             songs_root,
@@ -1044,6 +1261,10 @@ def prepare_cloud_cache(
             dry_run=dry_run,
             failed_map=failed_map,
             failed_path=failed_path,
+            mode=mode,
+            compressed_npz=compressed_npz,
+            cpu_workers=cpu_workers,
+            keep_drumsep_loaded=(mode == "drums" and not is_last_clean),
         )
         tot_processed += st["processed"]
         tot_skipped += st["skipped"]
@@ -1066,6 +1287,7 @@ def prepare_cloud_cache(
 
     summary = {
         "created_at": time.time(),
+        "mode": str(mode),
         "dry_run": bool(dry_run),
         "device": hw,
         "cache_dir": str(cache_dir),
@@ -1105,7 +1327,16 @@ def main() -> None:
     ap.add_argument("--mini-batch", type=int, default=16, help="Songs per resident-GPU pass")
     ap.add_argument("--sep-batch-size", type=int, default=2, help="Internal MDXC chunk batch size on RTX 4090")
     ap.add_argument("--ymt3-bsz", type=int, default=16, help="YourMT3+ inference batch size on RTX 4090")
+    ap.add_argument(
+        "--mode",
+        choices=("both", "drums", "guitar"),
+        default="both",
+        help="Cache scope: both (default), drums (skip Mel-Guitar & YourMT3+), or guitar (skip BS-Roformer/DrumSep)",
+    )
     ap.add_argument("--no-clean-drumsep", action="store_true", help="Skip MDX23C-DrumSep on clean-stem drums.ogg")
+    ap.add_argument("--compressed-npz", action="store_true", help="Save drums .npz with lossless zlib compression (~21% smaller)")
+    ap.add_argument("--only-present-songs", action="store_true", help="Only process songs currently unpacked in --songs-root (shard streaming)")
+    ap.add_argument("--cpu-workers", type=int, default=-1, help="Async CPU threads for Mel/CQT/NPZ saves (-1 = auto, 0 = sync)")
     ap.add_argument("--max-songs", type=int, default=None, help="Optional cap on songs processed (testing/waves)")
     ap.add_argument("--retry-failed", action="store_true", help="Clear failed_songs.json and retry failed songs")
     ap.add_argument("--recompute-plan", action="store_true", help="Regenerate hybrid_plan.json")
@@ -1124,6 +1355,10 @@ def main() -> None:
         sep_batch_size=args.sep_batch_size,
         ymt3_bsz=args.ymt3_bsz,
         clean_run_drumsep=not args.no_clean_drumsep,
+        mode=args.mode,
+        compressed_npz=args.compressed_npz,
+        only_present_songs=args.only_present_songs,
+        cpu_workers=int(args.cpu_workers),
         max_songs=args.max_songs,
         retry_failed=args.retry_failed,
         recompute_plan=args.recompute_plan,

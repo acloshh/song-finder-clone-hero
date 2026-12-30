@@ -61,9 +61,16 @@ def _load_audio_separator_model(
             return inst
 
         from audio_separator.separator import Separator
+        import shutil as _shutil
 
         m_dir.mkdir(parents=True, exist_ok=True)
-        out_tmp = Path(tempfile.gettempdir()) / "chb_sep_cache"
+        env_tmp = os.environ.get("CHB_SEP_TMPDIR")
+        if env_tmp:
+            out_tmp = Path(env_tmp)
+        elif os.name != "nt" and Path("/dev/shm").is_dir() and _shutil.disk_usage("/dev/shm").free >= 4 * (1024 ** 3):
+            out_tmp = Path("/dev/shm/chb_sep_cache")
+        else:
+            out_tmp = Path(tempfile.gettempdir()) / "chb_sep_cache"
         out_tmp.mkdir(parents=True, exist_ok=True)
 
         sep_kwargs = dict(

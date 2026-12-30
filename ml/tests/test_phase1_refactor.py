@@ -114,10 +114,56 @@ def test_chart_and_sng_roundtrip() -> None:
     assert "notes.chart" in names
 
 
+def test_beat_grid_zero_offset_sync() -> None:
+    """Regression test: beats[0] must ALWAYS be 0.0 so Offset=0 SyncTrack matches tick times within <1ms."""
+    from chart_builder import render_chart_text
+    from pipeline.beat_grid import _build_steady_beats, ensure_beats_start_at_zero, make_tick_converter
+
+    def _synctrack_to_sec(chart_txt: str, tick: float, res: int = 192) -> float:
+        m = re.search(r"\[SyncTrack\]\s*\{([^}]*)\}", chart_txt)
+        assert m is not None
+        tempos = [(int(tk), int(bm)) for tk, bm in re.findall(r"^\s*(\d+)\s*=\s*B\s+(\d+)", m.group(1), re.M)]
+        assert tempos and tempos[0][0] == 0
+        sec = 0.0
+        for idx, (tk0, bm0) in enumerate(tempos):
+            tk1 = tempos[idx + 1][0] if idx + 1 < len(tempos) else float("inf")
+            if tick <= tk1:
+                return sec + ((tick - tk0) / res) * (60000.0 / bm0)
+            sec += ((tk1 - tk0) / res) * (60000.0 / bm0)
+        return sec
+
+    # Case A: Lazy Song exact scenario (bpm=87.5, phase=0.3121s -> must emit lead-in beat at 0.0 and 192=B 87500)
+    dt_lazy = 60.0 / 87.5
+    raw_unanchored = [0.3121 + k * dt_lazy for k in range(80)]
+    beats_a, db_a = ensure_beats_start_at_zero(raw_unanchored, downbeat_p=0, time_sig=4)
+    assert beats_a[0] == 0.0 and abs(beats_a[1] - 0.3121) < 1e-6 and db_a == 1
+    assert ensure_beats_start_at_zero(beats_a, downbeat_p=db_a, time_sig=4) == (beats_a, db_a)  # idempotent
+    txt_a = render_chart_text("Lazy", "Bruno", beats_a, [(192, 0, False)], [{"tick": 192, "lanes": [0], "len": 0}])
+    to_tick_a = make_tick_converter(beats_a, res=192)
+    for t_real in (0.3121, 10.255, 30.826, 50.0):
+        tk = to_tick_a(t_real)
+        t_played = _synctrack_to_sec(txt_a, tk)
+        assert abs(t_played - t_real) < 0.001, f"Sync drift at {t_real}s: played={t_played}s"
+
+    # Case B: Short lead-in (t_anchor=0.08s, bpm=120 -> absorbed into beat 0->1 without >400 BPM spike)
+    beats_b = _build_steady_beats(0.08, 0.5, 30.0)
+    assert beats_b[0] == 0.0 and abs(beats_b[1] - 0.58) < 1e-6
+    txt_b = render_chart_text("ShortLead", "Test", beats_b, [(192, 0, False)], [{"tick": 192, "lanes": [0], "len": 0}])
+    to_tick_b = make_tick_converter(beats_b, res=192)
+    for t_real in (0.08, 0.58, 12.58, 25.08):
+        t_played = _synctrack_to_sec(txt_b, to_tick_b(t_real))
+        assert abs(t_played - t_real) < 0.001, f"ShortLead drift at {t_real}s: played={t_played}s"
+
+    # Case C: Far-offset unanchored grid [1.5, 2.0, 2.5, ...] -> steps backward cleanly to 0.0
+    beats_c, db_c = ensure_beats_start_at_zero([1.5 + 0.5 * k for k in range(20)], downbeat_p=0, time_sig=4)
+    assert beats_c[0] == 0.0 and abs(beats_c[3] - 1.5) < 1e-6 and db_c == 3
+
+
 if __name__ == "__main__":
     test_imports_and_facade()
     test_pro_separator_defaults()
     test_no_double_separation_and_4stem_view()
     test_no_silent_except_pass()
     test_chart_and_sng_roundtrip()
-    print("PHASE 1 VERIFICATION: ALL 5 TESTS PASSED!", flush=True)
+    test_beat_grid_zero_offset_sync()
+    print("PHASE 1 VERIFICATION: ALL 6 TESTS PASSED!", flush=True)

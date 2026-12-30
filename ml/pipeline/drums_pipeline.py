@@ -37,6 +37,10 @@ V7_DRUM_DECODER_CFG = {
     "use_tom_disambig": False,
     "hh_silence_gate": 0.018,
     "ride_silence_gate": 0.015,
+    "snare_silence_gate": 0.06,
+    "snare_kick_bleed_gate": 0.12,
+    "snare_ghost_burst_gate": 0.14,
+    "kick_silence_gate": 0.045,
     "kick_companion_rescue": True,
 }
 
@@ -71,8 +75,14 @@ V12_DRUM_REF11_WEIGHTS = (0.15, 0.15, 0.20, 0.45, 0.40, 0.45, 0.25, 0.50)
 V12_DRUM_THRESHOLDS = [0.50, 0.50, 0.50, 0.55, 0.52, 0.55, 0.55, 0.55]
 V12_DRUM_DECODER_CFG = {
     **V7_DRUM_DECODER_CFG,
+    "kick_companion_rescue": False,
     "use_dynamic_gap": True,
 }
+
+
+def get_drum_decoder_cfg(drums_mode: str) -> dict:
+    """Return the tuned Pro Drums decoder configuration for `drums_mode` (`v12_clean` vs legacy)."""
+    return dict(V12_DRUM_DECODER_CFG if drums_mode == "v12_clean" else V7_DRUM_DECODER_CFG)
 _CH_TO_CLASS = {pair: idx for idx, pair in enumerate(CLASS_TO_CH)}
 
 
@@ -181,6 +191,7 @@ def infer_pro_drums_v12_clean(
     """
     from drums_conformer_v11 import (
         infer_drums_conformer_v11_probs,
+        load_drums_conformer_v11,
         resolve_drums_conformer_ckpt,
     )
     from drums_v4_model import compute_drums_v4_features
@@ -225,18 +236,21 @@ def infer_pro_drums_v12_clean(
 
     # Model 1: DrumsConformerV11 (V12-upgraded) with per-class Temperature Scaling BEFORE Stage 2
     ckpt_to_use = conformer_ckpt
-    if conformer_model is None and ckpt_to_use is None:
-        ckpt_to_use = resolve_drums_conformer_ckpt(prefer_v12=True)
+    loaded_model = conformer_model
+    if loaded_model is None:
         if ckpt_to_use is None:
-            raise FileNotFoundError(
-                "No DrumsConformer checkpoint found (expected drums_conformer_v12_best.pt or drums_conformer_v11_best.pt)"
-            )
+            ckpt_to_use = resolve_drums_conformer_ckpt(prefer_v12=True)
+            if ckpt_to_use is None:
+                raise FileNotFoundError(
+                    "No DrumsConformer checkpoint found (expected drums_conformer_v12_best.pt or drums_conformer_v11_best.pt)"
+                )
+        loaded_model = load_drums_conformer_v11(ckpt_to_use, device=device or "cpu")
 
     probs = infer_drums_conformer_v11_probs(
         f7,
         tom_cqt,
         ckpt_path=ckpt_to_use if ckpt_to_use is not None else Path(),
-        model=conformer_model,
+        model=loaded_model,
         device=device,
         seg_frames=seg_frames,
         overlap=overlap,
@@ -244,11 +258,12 @@ def infer_pro_drums_v12_clean(
         apply_temperature=True,
     )
 
+    ckpt_val_thresholds = getattr(loaded_model, "val_thresholds", None)
     temps_recorded: list[float] | None = None
     if temperatures is not None:
         temps_recorded = [float(x) for x in temperatures]
-    elif conformer_model is not None and hasattr(conformer_model, "class_temperatures"):
-        temps_recorded = [float(x) for x in conformer_model.class_temperatures.detach().cpu().tolist()]
+    elif loaded_model is not None and hasattr(loaded_model, "class_temperatures"):
+        temps_recorded = [float(x) for x in loaded_model.class_temperatures.detach().cpu().tolist()]
 
     # Model 2: DrumOnsetRefinerV11 (2-pass with song-relative TomCQT normalization)
     refiner_v11_used = False
@@ -289,7 +304,12 @@ def infer_pro_drums_v12_clean(
             log.warning("V12 clean DrumOnsetRefinerV11 fallback: %s", exc)
             refiner_v11_used = False
 
-    active_thresholds = [float(x) for x in (thresholds if thresholds is not None else V12_DRUM_THRESHOLDS)]
+    resolved_ths = thresholds if thresholds is not None else (
+        ckpt_val_thresholds
+        if (isinstance(ckpt_val_thresholds, (list, tuple)) and len(ckpt_val_thresholds) == NUM_CLASSES)
+        else V12_DRUM_THRESHOLDS
+    )
+    active_thresholds = [float(x) for x in resolved_ths]
     if extras_out is not None:
         extras_out["ds_envs"] = ds_envs
         extras_out["v12_clean"] = True
@@ -754,6 +774,10 @@ def probs_to_hits(
     ft_centroid_q: float = 0.35,
     hh_silence_gate: float = 0.0,
     ride_silence_gate: float = 0.0,
+    snare_silence_gate: float = 0.0,
+    snare_kick_bleed_gate: float = 0.0,
+    snare_ghost_burst_gate: float = 0.0,
+    kick_silence_gate: float = 0.0,
     kick_companion_rescue: bool = False,
     bpm: float | None = None,
     use_dynamic_gap: bool = True,
@@ -842,6 +866,32 @@ def probs_to_hits(
                     if p_val < 0.72 or (not in_fill and p_val < 0.76):
                         continue
 
+            # Acoustic DrumSep anti-ghost gates for snare & kick (suppress -20..-24 dB Log-Mel ghosts & kick-bleed snares)
+            if drumsep_envs is not None and n_frames > 0:
+                lo2, hi2 = max(0, f - 2), min(n_frames, f + 3)
+                if c_idx == 1:
+                    ds_sn = drumsep_envs.get("snare")
+                    ds_kk = drumsep_envs.get("kick")
+                    if ds_sn is not None and len(ds_sn) == n_frames:
+                        e_sn = float(np.max(ds_sn[lo2:hi2]))
+                        if snare_silence_gate > 0.0 and p_val < 0.78 and e_sn < snare_silence_gate:
+                            continue
+                        if (
+                            snare_kick_bleed_gate > 0.0
+                            and p_val < 0.80
+                            and e_sn < snare_kick_bleed_gate
+                            and ds_kk is not None
+                            and len(ds_kk) == n_frames
+                        ):
+                            k_prob = float(np.max(probs[lo2:hi2, 0]))
+                            e_kk = float(np.max(ds_kk[lo2:hi2]))
+                            if k_prob >= 0.72 and e_kk >= 0.40:
+                                continue
+                elif c_idx == 0 and kick_silence_gate > 0.0 and p_val < 0.76:
+                    ds_kk = drumsep_envs.get("kick")
+                    if ds_kk is not None and len(ds_kk) == n_frames and float(np.max(ds_kk[lo2:hi2])) < kick_silence_gate:
+                        continue
+
             conf = (p_val - used_th) / max(0.05, 1.0 - used_th)
             if in_fill:
                 conf += 0.05
@@ -883,6 +933,32 @@ def probs_to_hits(
             resolved[conflict_idx] = h
 
     resolved.sort(key=lambda h: (h["t"], h["lane"]))
+
+    # Suppress quiet ghost snare echoes sitting 15..120 ms next to a strong real snare (keeps genuine rolls where every hit has real snare energy)
+    if snare_ghost_burst_gate > 0.0 and drumsep_envs is not None and n_frames > 0:
+        ds_sn = drumsep_envs.get("snare")
+        if ds_sn is not None and len(ds_sn) == n_frames:
+            strong_sn_times = np.asarray(
+                [
+                    h["t"]
+                    for h in resolved
+                    if h["cls"] == "snare"
+                    and float(np.max(ds_sn[max(0, int(h["f"]) - 2) : min(n_frames, int(h["f"]) + 3)])) >= 0.35
+                ],
+                dtype=np.float64,
+            )
+            if len(strong_sn_times):
+                pruned: list[dict] = []
+                for h in resolved:
+                    if h["cls"] == "snare" and h["prob"] < 0.80:
+                        f_h = int(h["f"])
+                        e_sn = float(np.max(ds_sn[max(0, f_h - 2) : min(n_frames, f_h + 3)]))
+                        if e_sn < snare_ghost_burst_gate:
+                            d_strong = np.abs(strong_sn_times - float(h["t"]))
+                            if np.any((d_strong >= 0.015) & (d_strong <= 0.120)):
+                                continue
+                    pruned.append(h)
+                resolved = pruned
 
     if use_tom_disambig and n_frames > 0:
         has_cent = toms_centroid is not None and len(toms_centroid) == n_frames
@@ -1013,27 +1089,122 @@ def quantize_drum_hits(
     to_tick: Callable[[float], float],
     res: int = RES,
     to_sec: Callable[[float], float] | None = None,
+    chord_cluster_sec: float = 0.036,
 ) -> list[tuple[int, int, bool]]:
-    """Quantize Pro Drums hits with triplet gating, 36ms anti-drift guard, and 2-hand limit."""
+    """Quantize Pro Drums hits with polyphonic chord-onset clustering, triplet gating, anti-drift, and 2-hand limit.
+
+    Simultaneous cross-piece hits (e.g. snare + hi-hat where the cymbal sizzle peaks 15-35 ms after
+    the sharper snare/kick transient) are clustered onto the sharpest anchor onset before quantization
+    so they never trigger false 32nd/64th-note visual flams.
+    """
     if not hits:
         return []
 
-    times = [float(h["t"]) for h in hits]
-    fast_eligible = [float(h["conf"]) >= 0.18 for h in hits]
-    qt_list = compute_quantized_ticks(
-        times, to_tick=to_tick, to_sec=to_sec, fast_eligible=fast_eligible, res=res
+    ordered = sorted(hits, key=lambda h: (float(h["t"]), int(h["lane"])))
+
+    # 1. Polyphonic Cross-Piece Chord Clustering (<= 36 ms across distinct lanes)
+    # Priority: sharp drum transients (kick/snare) anchor softer-attack cymbals (hihat/ride/crash).
+    def _anchor_priority(h: dict) -> tuple[int, float]:
+        cls = str(h.get("cls", ""))
+        lane = int(h["lane"])
+        if cls == "snare" or (lane == 1 and not h.get("cymbal")):
+            rank = 3
+        elif cls == "kick" or lane == 0:
+            rank = 3
+        elif not h.get("cymbal"):
+            rank = 2
+        else:
+            rank = 1
+        return (rank, float(h.get("conf", 0.0)))
+
+    clusters: list[list[dict]] = []
+    cur_cluster: list[dict] = []
+    cur_lanes: set[int] = set()
+    cur_t0 = 0.0
+    for h in ordered:
+        t_h = float(h["t"])
+        lane_h = int(h["lane"])
+        if cur_cluster and (t_h - cur_t0) <= chord_cluster_sec and lane_h not in cur_lanes:
+            cur_cluster.append(h)
+            cur_lanes.add(lane_h)
+        else:
+            if cur_cluster:
+                clusters.append(cur_cluster)
+            cur_cluster = [h]
+            cur_lanes = {lane_h}
+            cur_t0 = t_h
+    if cur_cluster:
+        clusters.append(cur_cluster)
+
+    # Quantize ONE unified anchor timestamp per polyphonic cluster so simultaneous snare+hihat
+    # never fools compute_quantized_ticks's `is_fast` roll detector into splitting them onto 32nds/64ths.
+    cluster_times: list[float] = []
+    cluster_fast_eligible: list[bool] = []
+    for cl in clusters:
+        anchor = max(cl, key=_anchor_priority)
+        cluster_times.append(float(anchor["t"]))
+        cluster_fast_eligible.append(any(float(h["conf"]) >= 0.18 for h in cl))
+
+    cluster_qts = compute_quantized_ticks(
+        cluster_times,
+        to_tick=to_tick,
+        to_sec=to_sec,
+        fast_eligible=cluster_fast_eligible,
+        res=res,
     )
 
     by_tick: dict[int, dict[int, dict]] = {}
-    for h, qt in zip(hits, qt_list):
+    for cl, qt in zip(clusters, cluster_qts):
         slot = by_tick.setdefault(qt, {})
-        lane = int(h["lane"])
-        prev = slot.get(lane)
-        if prev is None or h["conf"] > prev["conf"]:
-            slot[lane] = h
+        for h in cl:
+            lane = int(h["lane"])
+            prev = slot.get(lane)
+            if prev is None or h["conf"] > prev["conf"]:
+                slot[lane] = h
 
-    # Prune marginal 32nd-note ghost doubles on the same hand lane
+    # 2. Post-quantization micro-flam guard: snap a stray sub-16th trailing cymbal (36-44 ms late)
+    # onto an immediately preceding strong-grid snare/kick beat when not part of a 32nd-note cymbal run.
+    step16 = res // 4
     step32 = res // 8
+    sorted_qts = sorted(by_tick.keys())
+    for idx_q, qt in enumerate(sorted_qts):
+        if qt % step16 == 0:
+            continue
+        slot = by_tick.get(qt)
+        if not slot:
+            continue
+        # Find nearest preceding strong-grid beat within <= step32
+        prev_strong = None
+        for j in range(idx_q - 1, -1, -1):
+            pqt = sorted_qts[j]
+            if qt - pqt > step32:
+                break
+            if pqt % step16 == 0 and by_tick.get(pqt):
+                prev_strong = pqt
+                break
+        if prev_strong is None:
+            continue
+        p_slot = by_tick[prev_strong]
+        anchors = [ah for ah in p_slot.values() if not ah.get("cymbal")]
+        if not anchors:
+            continue
+        t_anchor = min(float(ah["t"]) for ah in anchors)
+        for lane in list(slot.keys()):
+            h = slot[lane]
+            if not h.get("cymbal") or lane in p_slot:
+                continue
+            dt = float(h["t"]) - t_anchor
+            if not (0.0 <= dt <= 0.044):
+                continue
+            # Preserve genuine 32nd-note cymbal runs (another hit on same lane right after)
+            in_fast_run = any(
+                (sorted_qts[k] - qt) <= step32 and lane in by_tick.get(sorted_qts[k], {})
+                for k in range(idx_q + 1, min(len(sorted_qts), idx_q + 4))
+            )
+            if not in_fast_run:
+                p_slot[lane] = slot.pop(lane)
+
+    # 3. Prune marginal 32nd-note ghost doubles on the same hand lane
     last_hand_tick: dict[int, tuple[int, float]] = {}
     for qt in sorted(by_tick.keys()):
         slot = by_tick[qt]

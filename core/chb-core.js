@@ -79,11 +79,11 @@
   }
 
   /* ---------- difficulty generation ---------- */
-  // gap in beats, max notes per chord, fret map for lanes 0..4, MIDI base note
+  // gap/burstGap/denseGap in beats, chordKeep = target powerchord frequency multiplier vs Expert
   const LEVELS = [
-    { key: 'H', name: 'Hard',   gap: 0.25, chord: 2, map: [0, 1, 2, 3, 4], midi: 84 },
-    { key: 'M', name: 'Medium', gap: 0.5,  chord: 2, map: [0, 1, 2, 3, 3], midi: 72 },
-    { key: 'E', name: 'Easy',   gap: 1.0,  chord: 1, map: [0, 1, 1, 2, 2], midi: 60 },
+    { key: 'H', name: 'Hard',   gap: 0.33, burstGap: 0.38, maxBurst: 2, denseGap: 0.55, maxDenseRun: 4, chord: 2, chordKeep: 0.78, map: [0, 1, 2, 3, 4], midi: 84 },
+    { key: 'M', name: 'Medium', gap: 0.50, burstGap: 0.55, maxBurst: 2, denseGap: 0.55, maxDenseRun: 2, chord: 2, chordKeep: 0.65, map: [0, 1, 2, 3, 3], midi: 72 },
+    { key: 'E', name: 'Easy',   gap: 1.00, burstGap: 0,    maxBurst: 0, denseGap: 0,    maxDenseRun: 0, chord: 1, chordKeep: 0.00, map: [0, 1, 1, 2, 2], midi: 60 },
   ];
 
   /* Tuning knobs for the generated levels.
@@ -96,15 +96,36 @@
       ...l,
       gap: l.gap * f,
       chord: k.chords ? l.chord : 1,
+      chordKeep: k.chords ? l.chordKeep : 0,
       map: l.key === 'M' && k.orangeMedium ? [0, 1, 2, 3, 4] : l.map,
     }));
   }
 
+  function beatStrength(t, res) {
+    const pos = ((t % res) + res) % res;
+    const beatInBar = ((Math.floor((t + res * 0.05) / res) % 4) + 4) % 4;
+    const isQuarter = pos < res * 0.08 || pos > res * 0.92;
+    if (isQuarter) return beatInBar === 0 ? 4.0 : beatInBar === 2 ? 3.5 : 3.0;
+    const isEighth = Math.abs(pos - res * 0.5) < res * 0.12;
+    if (isEighth) return (beatInBar === 0 || beatInBar === 2) ? 2.15 : 1.85;
+    return 1.0;
+  }
+
   function reduceChords(chords, res, lv, drums) {
-    const minGap = res * lv.gap, kept = [];
-    let last = -Infinity;
+    const eps = Math.max(1, Math.round(res * 0.03));
+    const minGap = res * lv.gap - eps;
+    const burstGap = lv.burstGap ? res * lv.burstGap + eps : 0;
+    const denseGap = lv.denseGap ? res * lv.denseGap + eps : 0;
+    const kept = [];
+    let last = -Infinity, burstRun = 0, denseRun = 0;
+
     for (const c of chords) {
-      if (c.t - last < minGap) continue;
+      const dt = c.t - last;
+      if (dt < minGap) continue;
+      const str = beatStrength(c.t, res);
+      if (burstGap > 0 && dt <= burstGap && lv.maxBurst > 0 && burstRun >= lv.maxBurst && str < 3.0) continue;
+      if (denseGap > 0 && dt <= denseGap && lv.maxDenseRun > 0 && denseRun >= lv.maxDenseRun && str < 3.0) continue;
+
       let fr = [...new Set(c.frets)].sort((a, b) => a - b);
       if (drums) {
         if (fr.length > lv.chord) { const pads = fr.filter(f => f !== 0); fr = pads.length ? pads.slice(0, lv.chord) : [0]; }
@@ -114,8 +135,73 @@
         if (fr.length > lv.chord) fr = lv.chord === 1 ? [fr[fr.length - 1]] : [fr[0], fr[fr.length - 1]];
       }
       kept.push({ t: c.t, frets: fr, len: drums ? 0 : c.len, cym: c.cym });
+      burstRun = (burstGap > 0 && dt <= burstGap) ? burstRun + 1 : 1;
+      denseRun = (denseGap > 0 && dt <= denseGap) ? denseRun + 1 : 1;
       last = c.t;
     }
+
+    // Ensure Hard (~74-78%) and Medium (~54-60%) maintain clear musical steps below Expert even on pure 8th-note songs
+    if ((lv.key === 'H' || lv.key === 'M') && chords.length >= 60) {
+      const capRatio = lv.key === 'H' ? 0.80 : 0.63;
+      const targetRatio = lv.key === 'H' ? 0.75 : 0.57;
+      if (kept.length > Math.round(chords.length * capRatio)) {
+        const target = Math.round(chords.length * targetRatio);
+        const scored = [];
+        for (let i = 0; i < kept.length; i++) {
+          const cur = kept[i];
+          const str = beatStrength(cur.t, res);
+          if ((!drums && cur.len > 0) || str >= 4.0) continue;
+          if (lv.key === 'H' && str >= 3.0) continue;
+          if (drums && cur.frets.includes(1)) continue; // preserve backbeat snare
+          let sc = str;
+          if (!drums && cur.frets.length >= 2) sc += 0.8;
+          if (i > 0 && kept[i - 1].frets.join(',') === cur.frets.join(',')) sc -= 1.0;
+          if (i > 0 && cur.t - kept[i - 1].t <= res * 0.56) sc -= 0.4;
+          scored.push({ i, sc });
+        }
+        scored.sort((a, b) => (a.sc - b.sc) || (a.i - b.i));
+        const dropSet = new Set(scored.slice(0, Math.max(0, kept.length - target)).map(x => x.i));
+        if (dropSet.size > 0) {
+          const filtered = kept.filter((_, idx) => !dropSet.has(idx));
+          kept.length = 0;
+          for (const item of filtered) kept.push(item);
+        }
+      }
+    }
+
+    // Thin powerchord / multi-note frequency smoothly across Hard (-15%) and Medium (-20% vs Hard)
+    const chordKeep = lv.chordKeep ?? 1.0;
+    if (!drums && lv.chord >= 2 && chordKeep > 0 && chordKeep < 1 && chords.length > 0 && kept.length > 0) {
+      let expChords = 0;
+      for (const c of chords) {
+        const u = new Set(c.frets.filter(f => f !== 7));
+        if (u.size >= 2) expChords++;
+      }
+      const expFreq = expChords / chords.length;
+      const chordIdxs = [];
+      for (let i = 0; i < kept.length; i++) {
+        if (kept[i].frets.length >= 2) chordIdxs.push(i);
+      }
+      const targetChords = Math.min(chordIdxs.length, Math.round(kept.length * expFreq * chordKeep));
+      if (chordIdxs.length > targetChords) {
+        const barLen = Math.max(1, 4 * res);
+        const scored = chordIdxs.map(idx => {
+          let sc = beatStrength(kept[idx].t, res);
+          if (kept[idx].len > 0) sc += 1.0;
+          if (idx > 0 && kept[idx - 1].frets.length >= 2 && kept[idx - 1].frets.join(',') === kept[idx].frets.join(',')) sc -= 1.2;
+          if (idx > 0 && kept[idx].t - kept[idx - 1].t <= res * 0.55) sc -= 0.35;
+          const barPos = ((kept[idx].t % barLen) + barLen) % barLen;
+          return { idx, sc, barPos };
+        });
+        scored.sort((a, b) => (a.sc - b.sc) || (b.barPos - a.barPos) || (a.idx - b.idx));
+        const dropCount = chordIdxs.length - targetChords;
+        for (let k = 0; k < dropCount; k++) {
+          const item = kept[scored[k].idx];
+          item.frets = [item.frets[0]];
+        }
+      }
+    }
+
     if (!drums) {
       for (let i = 0; i < kept.length; i++) {
         let len = kept[i].len;
@@ -462,16 +548,23 @@
         const t = +n[1], a = +n[3], len = +n[4];
         if (n[2] === 'S') { if (a === 2) sp.push([t, t + len]); continue; }
         let lane;
-        if (drums) { if (a > 5) continue; lane = a; }
+        if (drums) {
+          if (a >= 66 && a <= 68) {
+            if (!byTick.has(t)) byTick.set(t, { tick: t, lanes: [], len: 0, cym: new Set() });
+            byTick.get(t).cym.add(a - 64);
+            continue;
+          }
+          if (a > 5) continue; lane = a;
+        }
         else { if (a === 7) lane = -1; else if (a <= 4) lane = a; else continue; }
-        if (!byTick.has(t)) byTick.set(t, { tick: t, lanes: [], len: 0 });
+        if (!byTick.has(t)) byTick.set(t, { tick: t, lanes: [], len: 0, cym: new Set() });
         const c = byTick.get(t); c.lanes.push(lane); c.len = Math.max(c.len, len);
       }
       if (!byTick.size) continue;
-      const notes = [...byTick.values()].sort((a, b) => a.tick - b.tick).map(c => ({
+      const notes = [...byTick.values()].filter(c => c.lanes.length).sort((a, b) => a.tick - b.tick).map(c => ({
         t: toSec(c.tick) + offset,
         end: c.len >= res / 3 && !drums ? toSec(c.tick + c.len) + offset : 0,
-        lanes: c.lanes, sp: inPhrase(sp, c.tick),
+        lanes: c.lanes, cym: drums ? [...c.cym] : [], sp: inPhrase(sp, c.tick),
       }));
       (tracks[inst] = tracks[inst] || {})[diff] = notes;
     }
@@ -491,14 +584,23 @@
       const inst = MIDI_TRACKS[tname];
       if (!inst || (tname === 'PART GUITAR COOP' && tracks.guitar)) continue;
       const drums = inst === 'drums';
-      const open = new Map(), raw = [], sp = [];
+      const open = new Map(), raw = [], sp = [], tomOpen = new Map(), toms = { 2: [], 3: [], 4: [] };
       for (const e of ev) {
         if (e.st === undefined) continue;
         const hi = e.st & 0xF0, on = hi === 0x90 && e.d2 > 0, off = hi === 0x80 || (hi === 0x90 && e.d2 === 0);
-        if (on) open.set(e.d1, e.t);
-        else if (off && open.has(e.d1)) { const t0 = open.get(e.d1); open.delete(e.d1); raw.push([e.d1, t0, e.t]); }
+        if (on) {
+          if (drums && e.d1 >= 110 && e.d1 <= 112) { if (!tomOpen.has(e.d1)) tomOpen.set(e.d1, e.t); }
+          else open.set(e.d1, e.t);
+        } else if (off) {
+          if (drums && e.d1 >= 110 && e.d1 <= 112 && tomOpen.has(e.d1)) {
+            toms[e.d1 - 108].push([tomOpen.get(e.d1), e.t]); tomOpen.delete(e.d1);
+          } else if (open.has(e.d1)) { const t0 = open.get(e.d1); open.delete(e.d1); raw.push([e.d1, t0, e.t]); }
+        }
       }
+      for (const [n, a] of tomOpen) toms[n - 108].push([a, a + 1]);
       for (const [n, a, b] of raw) if (n === 116) sp.push([a, b]);
+      const hasFiveLane = drums && raw.some(([n]) => n === 101);
+      const isTomAt = (ln, tick) => (toms[ln] || []).some(([a, b]) => tick >= a - 1 && (a === b ? tick <= b + 1 : tick < b));
       for (const [diff, base] of [['E', 60], ['M', 72], ['H', 84], ['X', 96]]) {
         const byTick = new Map();
         for (const [n, a, b] of raw) {
@@ -510,7 +612,9 @@
         (tracks[inst] = tracks[inst] || {})[diff] = [...byTick.values()].sort((x, y) => x.tick - y.tick).map(c => ({
           t: toSec(c.tick),
           end: !drums && c.len >= res / 3 ? toSec(c.tick + c.len) : 0,
-          lanes: c.lanes, sp: inPhrase(sp, c.tick),
+          lanes: c.lanes,
+          cym: drums && !hasFiveLane ? c.lanes.filter(ln => ln >= 2 && ln <= 4 && !isTomAt(ln, c.tick)) : [],
+          sp: inPhrase(sp, c.tick),
         }));
       }
     }
@@ -526,7 +630,7 @@
     const tracks = chart ? notesFromChart(utf8.decode(chart.data)) : mid ? notesFromMidi(mid.data) : {};
     const delay = (parseFloat(meta.delay) || 0) / 1000;
     if (delay) for (const lv of Object.values(tracks)) for (const notes of Object.values(lv)) for (const n of notes) { n.t += delay; if (n.end) n.end += delay; }
-    const audio = sng.files.filter(f => /\.(ogg|opus|mp3|wav)$/i.test(f.name) && !/^preview\./i.test(f.name));
+    const audio = sng.files.filter(f => /\.(ogg|opus|mp3|wav|flac|m4a)$/i.test(f.name) && !/^(preview|crowd)\./i.test(f.name));
     const image = sng.files.find(f => /^album\.(jpe?g|png)$/i.test(f.name));
     const bgImage = sng.files.find(f => /^background\.(jpe?g|png)$/i.test(f.name));
     const bgVideo = sng.files.find(f => /^video\.(mp4|webm|ogv)$/i.test(f.name));
@@ -722,38 +826,72 @@
   /* ---------- drum track from detected hits ---------- */
   function hasDrums(sng) { return !!sngDifficulties(sng).drums; }
 
-  /* hits: [{ t, lane }] in seconds; lane 0 kick, 1 red, 2 yellow, 3 blue, 4 green. Snapped to 16ths of the song's own tempo map. */
+  /* hits: [{ t, lane, cymbal? }] in seconds; lane 0 kick, 1 red, 2 yellow, 3 blue, 4 green. Snapped to song's tempo map. */
   function addDrumTrack(sng, hits) {
-    const clock = songClock(sng), grid = clock.res / 4, byTick = new Map();
+    const clock = songClock(sng), grid = clock.res / 4, grid3 = clock.res / 3;
+    const hasProFlags = hits.some(h => h.cymbal !== undefined);
+    const byTick = new Map();
     for (const h of hits) {
-      // hi-hats go on 8ths, as charters usually simplify them; the rest on 16ths
-      const step = h.lane === 2 ? grid * 2 : grid;
-      const tick = Math.round(clock.toTick(h.t) / step) * step;
-      if (!byTick.has(tick)) byTick.set(tick, new Set());
-      byTick.get(tick).add(h.lane);
+      let tick;
+      if (hasProFlags) {
+        const raw = Math.max(0, clock.toTick(h.t));
+        const q16 = Math.round(raw / grid) * grid, q3 = Math.round(raw / grid3) * grid3;
+        tick = (Math.abs(raw - q3) < Math.abs(raw - q16) - 6 && Math.abs(raw - q16) > 10) ? q3 : q16;
+      } else {
+        // hi-hats go on 8ths in legacy browser heuristic; the rest on 16ths
+        const step = h.lane === 2 ? grid * 2 : grid;
+        tick = Math.round(clock.toTick(h.t) / step) * step;
+      }
+      if (!byTick.has(tick)) byTick.set(tick, new Map());
+      const slot = byTick.get(tick);
+      const isCym = h.cymbal !== undefined ? !!h.cymbal : (h.lane === 2 || h.lane === 4);
+      if (!slot.has(h.lane)) slot.set(h.lane, isCym);
     }
     const ticks = [...byTick.keys()].sort((a, b) => a - b);
+    if (hasProFlags) {
+      for (const t of ticks) {
+        const slot = byTick.get(t);
+        const hands = [...slot.keys()].filter(l => l !== 0).sort((a, b) => a - b);
+        if (hands.length > 2) for (const drop of hands.slice(2)) slot.delete(drop);
+      }
+    }
     const chart = sng.files.find(f => /\.chart$/i.test(f.name));
     const mid = sng.files.find(f => /\.midi?$/i.test(f.name));
     if (chart) {
       const lines = [];
-      for (const t of ticks) for (const l of [...byTick.get(t)].sort()) {
-        lines.push(`  ${t} = N ${l} 0`);
-        if (l === 2 || l === 4) lines.push(`  ${t} = N ${64 + l} 0`);   // yellow and green are cymbals
+      for (const t of ticks) {
+        const slot = byTick.get(t);
+        for (const l of [...slot.keys()].sort((a, b) => a - b)) {
+          lines.push(`  ${t} = N ${l} 0`);
+          if (slot.get(l) && l >= 2 && l <= 4) lines.push(`  ${t} = N ${64 + l} 0`);
+        }
       }
       chart.data = enc.encode(utf8.decode(chart.data).replace(/\s*$/, '\r\n') + `[ExpertDrums]\r\n{\r\n${lines.join('\r\n')}\r\n}\r\n`);
     } else if (mid) {
       const m = parseMidi(mid.data), ev = [{ t: 0, meta: 3, data: enc.encode('PART DRUMS') }], len = Math.max(1, clock.res >> 4);
-      for (const t of ticks) for (const l of byTick.get(t)) {
-        ev.push({ t, st: 0x90, d1: 96 + l, d2: 100, n: 2, pri: 1 }, { t: t + len, st: 0x80, d1: 96 + l, d2: 0, n: 2, pri: -1 });
+      for (const t of ticks) {
+        const slot = byTick.get(t);
+        for (const l of [...slot.keys()].sort((a, b) => a - b)) {
+          ev.push({ t, st: 0x90, d1: 96 + l, d2: 100, n: 2, pri: 1 }, { t: t + len, st: 0x80, d1: 96 + l, d2: 0, n: 2, pri: -1 });
+          if (l >= 2 && l <= 4 && !slot.get(l)) {
+            const tm = 108 + l;   // 110 yellow tom, 111 blue tom, 112 green tom
+            ev.push({ t, st: 0x90, d1: tm, d2: 100, n: 2, pri: 1 }, { t: t + len, st: 0x80, d1: tm, d2: 0, n: 2, pri: -1 });
+          }
+        }
       }
       ev.forEach((e, i) => { e._i = i; });
       ev.sort((x, y) => x.t - y.t || (x.pri || 0) - (y.pri || 0) || x._i - y._i);
       m.tracks.push(ev);
       mid.data = writeMidi(m);
     } else return false;
+    const setMeta = (k, v) => { const x = sng.meta.find(m => m[0] === k); if (x) x[1] = v; else sng.meta.push([k, v]); };
     const d = sng.meta.find(x => x[0] === 'diff_drums');
-    if (d) { if (d[1] === '-1') d[1] = '2'; } else sng.meta.push(['diff_drums', '2']);
+    if (d) { if (d[1] === '-1') d[1] = '3'; } else sng.meta.push(['diff_drums', '3']);
+    if (hasProFlags) {
+      setMeta('pro_drums', 'True');
+      const dr = sng.meta.find(x => x[0] === 'diff_drums_real');
+      if (!dr || dr[1] === '-1') setMeta('diff_drums_real', '3');
+    }
     return true;
   }
 
@@ -802,6 +940,52 @@
     const out = new Uint8Array(all.reduce((s, p) => s + p.length, 0));
     let p = 0; for (const a of all) { out.set(a, p); p += a.length; }
     return out;
+  }
+
+  async function _inflateRaw(raw) {
+    if (typeof DecompressionStream !== 'undefined') {
+      const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    if (typeof require === 'function') return new Uint8Array(require('zlib').inflateRawSync(raw));
+    throw new Error('Tu navegador no soporta descomprimir ZIP en la vista previa.');
+  }
+
+  // zip bytes -> Promise<[{ name, data }]> (supports STORE=0 and DEFLATE=8 via Central Directory)
+  async function readZip(buf) {
+    const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const minOff = Math.max(0, u8.length - 65557);
+    let eocd = -1;
+    for (let i = u8.length - 22; i >= minOff; i--) {
+      if (dv.getUint32(i, true) === 0x06054b50 && i + 22 + dv.getUint16(i + 20, true) === u8.length) {
+        eocd = i; break;
+      }
+    }
+    if (eocd < 0) throw new Error('Archivo ZIP inválido o incompleto.');
+    const count = dv.getUint16(eocd + 10, true);
+    let p = dv.getUint32(eocd + 16, true);
+    const files = [];
+    for (let i = 0; i < count; i++) {
+      if (p + 46 > u8.length || dv.getUint32(p, true) !== 0x02014b50) break;
+      const method = dv.getUint16(p + 10, true);
+      const compSize = dv.getUint32(p + 20, true);
+      const nameLen = dv.getUint16(p + 28, true);
+      const extraLen = dv.getUint16(p + 30, true);
+      const cmtLen = dv.getUint16(p + 32, true);
+      const localOff = dv.getUint32(p + 42, true);
+      const name = utf8.decode(u8.subarray(p + 46, p + 46 + nameLen));
+      p += 46 + nameLen + extraLen + cmtLen;
+      if (!name || name.endsWith('/')) continue;
+      if (localOff + 30 > u8.length || dv.getUint32(localOff, true) !== 0x04034b50) continue;
+      const lName = dv.getUint16(localOff + 26, true);
+      const lExtra = dv.getUint16(localOff + 28, true);
+      const start = localOff + 30 + lName + lExtra;
+      const raw = u8.subarray(start, start + compSize);
+      const data = method === 0 ? raw.slice() : method === 8 ? await _inflateRaw(raw) : null;
+      if (data) files.push({ name, data });
+    }
+    return files;
   }
 
   // a .sng becomes a classic song folder: song.ini + chart + audio + art, inside "Artist - Name/"
@@ -880,7 +1064,7 @@
 
   const api = {
     readSng, writeSng, readSngIndex, xorData, parseMidi, writeMidi, reduceChartText, reduceMidi, processSng, sngDifficulties, songTimeline,
-    levelsFor, DEFAULT_KNOBS, makeZip, sngToZip,
+    levelsFor, DEFAULT_KNOBS, makeZip, readZip, sngToZip,
     peekSng, songClock, hasLyrics, parseLrc, lrcToPhrases, findLyrics, addLyrics, hasDrums, addDrumTrack, setBackground,
     encoreSearch, fetchSng, findSongs, pickBest, nativeDiffs, hasNative, canFill, fileName, summarize,
     INST_LABEL, LEVEL_LABEL, FILES,

@@ -117,6 +117,7 @@ def mix_stems_ffmpeg(
     audio_format: str = "ogg",
     sample_rate: int = SAMPLE_RATE,
     ffmpeg_bin: str | None = None,
+    ogg_quality: int = 6,
 ) -> None:
     """Combine one or more stems into a stereo `sample_rate` audio file at unity gain + soft peak limiter."""
     if not stems:
@@ -127,8 +128,12 @@ def mix_stems_ffmpeg(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ff = ffmpeg_bin or resolve_ffmpeg()
 
-    # Fast lossless copy when a single stem is already in the target .ogg/.opus/.flac format & stereo
-    if len(stems) == 1 and stems[0].suffix.lower() == f".{audio_format}":
+    # Fast lossless copy when a single stem is already in the target .ogg/.opus/.flac format & no down-quality requested
+    if (
+        len(stems) == 1
+        and stems[0].suffix.lower() == f".{audio_format}"
+        and (audio_format != "ogg" or int(ogg_quality) >= 6)
+    ):
         shutil.copy2(stems[0], out_path)
         return
 
@@ -154,12 +159,14 @@ def mix_stems_ffmpeg(
         )
         filter_expr = ";".join(prep + [mix])
 
+    codec_args = ["-c:a", "libvorbis", "-q:a", str(int(ogg_quality))] if audio_format == "ogg" else CODEC_ARGS[audio_format]
+    out_sr = 48000 if audio_format == "opus" else sample_rate
     cmd.extend([
         "-filter_complex", filter_expr,
         "-map", "[out]",
-        "-ar", str(sample_rate),
+        "-ar", str(out_sr),
         "-ac", "2",
-        *CODEC_ARGS[audio_format],
+        *codec_args,
         str(out_path),
     ])
     proc = subprocess.run(cmd, capture_output=True, check=False)
@@ -209,6 +216,7 @@ def prepare_song_staging(
     audio_format: str = "ogg",
     include_guitar_stem: bool = True,
     ffmpeg_bin: str | None = None,
+    ogg_quality: int = 6,
 ) -> dict[str, Any]:
     """Build one song's cloud-ready folder `<stage_root>/<song_id>/` using relative filenames only."""
     sid = entry["id"]
@@ -243,6 +251,7 @@ def prepare_song_staging(
             out_dir / drums_name,
             audio_format=audio_format,
             ffmpeg_bin=ffmpeg_bin,
+            ogg_quality=ogg_quality,
         )
         rel_files["drums_audio"] = drums_name
 
@@ -253,6 +262,7 @@ def prepare_song_staging(
         out_dir / mix_name,
         audio_format=audio_format,
         ffmpeg_bin=ffmpeg_bin,
+        ogg_quality=ogg_quality,
     )
     rel_files["full_mix_audio"] = mix_name
 
@@ -264,6 +274,7 @@ def prepare_song_staging(
             out_dir / guitar_name,
             audio_format=audio_format,
             ffmpeg_bin=ffmpeg_bin,
+            ogg_quality=ogg_quality,
         )
         rel_files["guitar_audio"] = guitar_name
 
@@ -415,12 +426,15 @@ def pack_catalog_to_shards(
     splits_path: Path | None = None,
     splits_filter: set[str] | None = None,
     audio_format: str = "ogg",
+    ogg_quality: int = 6,
+    drums_only: bool = False,
     include_guitar_stem: bool = True,
     max_shard_mb: float = 2048.0,
     max_songs_per_shard: int = 150,
     workers: int = 4,
     dry_run: bool = False,
     dry_run_count: int = 5,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Pack raw catalog songs into cloud-ready `.tar` shards using CPU-only ffmpeg mixing."""
     t0 = time.perf_counter()
@@ -441,6 +455,9 @@ def pack_catalog_to_shards(
 
     if splits_filter:
         songs = [s for s in songs if s.get("split") in splits_filter]
+    if drums_only:
+        songs = [s for s in songs if s.get("has_valid_drums")]
+        include_guitar_stem = False
 
     if dry_run:
         songs = _select_dry_run_songs(songs, songs_root, count=dry_run_count)
@@ -449,6 +466,7 @@ def pack_catalog_to_shards(
     ffmpeg_bin = resolve_ffmpeg()
     max_shard_bytes = int(max_shard_mb * 1024 * 1024)
 
+    n_songs_requested = len(songs)
     shard_prefix = "dry_run_shard" if dry_run else "v12_raw_shard"
     shard_idx = 0
     cur_tar: tarfile.TarFile | None = None
@@ -459,6 +477,79 @@ def pack_catalog_to_shards(
     failed: list[dict[str, str]] = []
     total_packed_songs = 0
     total_packed_bytes = 0
+
+    if resume and not dry_run:
+        req_id_set = {s["id"] for s in songs}
+        already_packed_ids: set[str] = set()
+        max_valid_idx = -1
+        idx_re = re.compile(rf"^{re.escape(shard_prefix)}_(\d+)\.tar$")
+        for tp in sorted(out_dir.glob(f"{shard_prefix}_*.tar")):
+            m_idx = idx_re.match(tp.name)
+            if not m_idx:
+                continue
+            valid = False
+            sids_sorted: list[str] = []
+            sz = tp.stat().st_size
+            try:
+                # Properly closed uncompressed tar files always end with >=1024 zero bytes.
+                if sz >= 1024:
+                    with open(tp, "rb") as raw_f:
+                        raw_f.seek(-1024, os.SEEK_END)
+                        eof_ok = raw_f.read(1024) == (b"\x00" * 1024)
+                else:
+                    eof_ok = False
+                if eof_ok:
+                    by_song: dict[str, set[str]] = {}
+                    max_end = 0
+                    with tarfile.open(tp, "r") as tf:
+                        for mem in tf.getmembers():
+                            end_pos = mem.offset_data + mem.size
+                            if end_pos > max_end:
+                                max_end = end_pos
+                            parts = Path(mem.name).parts
+                            if len(parts) >= 2:
+                                by_song.setdefault(parts[0], set()).add(parts[-1])
+                    if by_song and max_end <= sz:
+                        all_complete = True
+                        for sid, fnames in by_song.items():
+                            if (
+                                sid not in req_id_set
+                                or sid in already_packed_ids
+                                or "meta.json" not in fnames
+                                or not ("notes.mid" in fnames or "notes.chart" in fnames)
+                                or not any(f.startswith("full_mix.") for f in fnames)
+                            ):
+                                all_complete = False
+                                break
+                        if all_complete:
+                            valid = True
+                            sids_sorted = sorted(by_song.keys())
+            except Exception as exc:
+                log.warning("[resume] Discarding invalid shard %s: %s", tp.name, exc)
+
+            if valid:
+                shards_meta.append({
+                    "shard_file": tp.name,
+                    "n_songs": len(sids_sorted),
+                    "size_bytes": sz,
+                    "size_mb": round(sz / (1024 * 1024), 2),
+                    "song_ids": sids_sorted,
+                })
+                already_packed_ids.update(sids_sorted)
+                total_packed_songs += len(sids_sorted)
+                total_packed_bytes += sz
+                max_valid_idx = max(max_valid_idx, int(m_idx.group(1)))
+            else:
+                print(f"[resume] Removing incomplete/unclosed shard {tp.name} ({sz / (1024**2):.1f} MB)", flush=True)
+                tp.unlink(missing_ok=True)
+
+        shard_idx = max_valid_idx + 1
+        songs = [s for s in songs if s["id"] not in already_packed_ids]
+        print(
+            f"[resume] Kept {len(shards_meta)} complete shards ({total_packed_songs}/{n_songs_requested} songs, "
+            f"{total_packed_bytes / (1024**3):.2f} GB). Remaining to pack: {len(songs)} songs (next shard={shard_idx:04d}).",
+            flush=True,
+        )
 
     def _open_new_shard() -> None:
         nonlocal shard_idx, cur_tar, cur_tar_path, cur_bytes, cur_songs
@@ -503,6 +594,7 @@ def pack_catalog_to_shards(
                             audio_format=audio_format,
                             include_guitar_stem=include_guitar_stem,
                             ffmpeg_bin=ffmpeg_bin,
+                            ogg_quality=ogg_quality,
                         ): entry
                         for entry in batch
                     }
@@ -541,7 +633,7 @@ def pack_catalog_to_shards(
             if not dry_run and (b_start + len(batch)) % 50 < batch_size:
                 elapsed = time.perf_counter() - t0
                 print(
-                    f"[pack] {total_packed_songs}/{len(songs)} songs packed "
+                    f"[pack] {total_packed_songs}/{n_songs_requested} songs packed "
                     f"({total_packed_bytes / (1024**3):.2f} GB, {elapsed:.1f}s)",
                     flush=True,
                 )
@@ -568,7 +660,7 @@ def pack_catalog_to_shards(
         "dry_run": dry_run,
         "audio_format": audio_format,
         "include_guitar_stem": include_guitar_stem,
-        "n_songs_requested": len(songs),
+        "n_songs_requested": n_songs_requested,
         "n_songs_packed": total_packed_songs,
         "n_failed": len(failed),
         "failed": failed,
@@ -594,6 +686,8 @@ def main() -> None:
     parser.add_argument("--songs-root", type=Path, default=None, help="Root folder for relative catalog paths")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory for .tar shards")
     parser.add_argument("--audio-format", choices=("ogg", "opus", "flac"), default="ogg")
+    parser.add_argument("--ogg-quality", type=int, default=6, help="libvorbis -q:a quality (4=~128k compact, 6=~192k default)")
+    parser.add_argument("--drums-only", action="store_true", help="Only pack songs with valid Pro Drums and omit guitar stems")
     parser.add_argument("--no-guitar-stem", action="store_true", help="Skip packing isolated guitar.<ext>")
     parser.add_argument("--max-shard-mb", type=float, default=2048.0, help="Max uncompressed size per .tar shard (MB)")
     parser.add_argument("--max-songs-per-shard", type=int, default=150)
@@ -601,6 +695,7 @@ def main() -> None:
     parser.add_argument("--splits-filter", nargs="+", default=None, help="Only pack specific splits (e.g. blind_standard)")
     parser.add_argument("--dry-run", action="store_true", help="Test packing 5 diverse songs and verify the shard")
     parser.add_argument("--dry-run-count", type=int, default=5, help="Number of songs to pack in --dry-run mode")
+    parser.add_argument("--resume", action="store_true", help="Keep already-completed valid shards in --out-dir and pack only remaining songs")
     args = parser.parse_args()
 
     from dataset_rb_catalog import resolve_songs_root
@@ -617,12 +712,15 @@ def main() -> None:
         splits_path=args.splits if args.splits.is_file() else None,
         splits_filter=set(args.splits_filter) if args.splits_filter else None,
         audio_format=args.audio_format,
-        include_guitar_stem=not args.no_guitar_stem,
+        ogg_quality=args.ogg_quality,
+        drums_only=args.drums_only,
+        include_guitar_stem=(not args.no_guitar_stem) and (not args.drums_only),
         max_shard_mb=args.max_shard_mb,
         max_songs_per_shard=args.max_songs_per_shard,
         workers=args.workers,
         dry_run=args.dry_run,
         dry_run_count=args.dry_run_count,
+        resume=args.resume,
     )
 
     mode = "DRY-RUN" if args.dry_run else "FULL PACK"

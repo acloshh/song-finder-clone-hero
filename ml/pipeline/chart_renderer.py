@@ -32,6 +32,7 @@ from pipeline.beat_grid import (
     _beat_grid_alignment_err,
     _build_steady_beats,
     build_smart_lead_stem,
+    ensure_beats_start_at_zero,
     estimate_smart_beat_grid,
     make_sec_converter,
     make_tick_converter,
@@ -39,6 +40,7 @@ from pipeline.beat_grid import (
 from pipeline.drums_pipeline import (
     V7_DRUM_DECODER_CFG,
     _apply_section_drum_dynamics,
+    get_drum_decoder_cfg,
     infer_pro_drums_probs,
     probs_to_hits,
     quantize_drum_hits,
@@ -82,6 +84,8 @@ def render_chart_text(
     drum_diffs: dict[str, list[tuple[int, int, bool]]] | None = None,
 ) -> str:
     """Render complete Clone Hero notes.chart with SyncTrack, [Events] sections, Solos, Star Power, HOPOs/Taps, and full EMHX (Expert/Hard/Medium/Easy) for Guitar, Bass, and Pro Drums."""
+    if beats and abs(float(beats[0])) > 0.005:
+        log.warning("render_chart_text received beats[0]=%.4fs != 0.0 with Offset=0; chart would drift early!", float(beats[0]))
     q = lambda s: str(s).replace('"', "'")
     sync = [f"0 = TS {int(time_sig)}"]
     prev_bpm_milli = None
@@ -498,29 +502,42 @@ def process_audio_to_sng(
             log.warning("Chart pipeline fallback triggered (%s): %s", "neural_res =".strip(), exc)
             neural_res = None
 
+    def _project_downbeat(dst_beats: list[float], src_beats: list[float], src_db_p: int, ts: int) -> int:
+        ts_safe = max(1, int(ts))
+        if not dst_beats or not src_beats:
+            return int(src_db_p) % ts_safe
+        src_idx = int(src_db_p) % ts_safe
+        if src_idx + ts_safe < len(src_beats):
+            src_idx += ts_safe
+        if src_idx >= len(src_beats):
+            return int(src_db_p) % ts_safe
+        t_db = float(src_beats[src_idx])
+        return int(np.argmin(np.abs(np.asarray(dst_beats, dtype=np.float64) - t_db))) % ts_safe
+
     time_sig = 4
     if bpm_override is not None:
         beats, bpm, is_click = beats_h, round(float(bpm_h), 3), True
         downbeat_p = _align_downbeat(beats, probs, fps=FPS)
         if neural_res is not None:
-            _, bpm_bt, db_bt, _, ts_bt = neural_res
+            beats_bt, bpm_bt, db_bt, _, ts_bt = neural_res
             time_sig = int(ts_bt)
             if abs(bpm_bt - bpm) <= 0.05 * bpm or abs(bpm_bt * 0.5 - bpm) <= 0.05 * bpm:
                 beat_tracker_used = "smart+beat_this"
-                downbeat_p = int(db_bt) % time_sig
+                downbeat_p = _project_downbeat(beats, beats_bt, int(db_bt), time_sig)
     elif click_h and (neural_res is None or neural_res[3]):
         beats, bpm, is_click = beats_h, round(float(bpm_h), 3), True
         if abs(bpm - round(bpm)) <= 0.08:
             bpm = float(round(bpm))
             dt_clean = 60.0 / bpm
-            beats = _build_steady_beats(beats[0] if beats else 0.0, dt_clean, duration)
+            phase_anchor = beats[1] if (len(beats) >= 2 and beats[0] <= 1e-6) else (beats[0] if beats else 0.0)
+            beats = _build_steady_beats(phase_anchor, dt_clean, duration)
         downbeat_p = _align_downbeat(beats, probs, fps=FPS)
         if neural_res is not None:
-            _, bpm_bt, db_bt, _, ts_bt = neural_res
+            beats_bt, bpm_bt, db_bt, _, ts_bt = neural_res
             time_sig = int(ts_bt)
             if abs(bpm_bt - bpm) <= 0.05 * bpm or abs(bpm_bt * 0.5 - bpm) <= 0.05 * bpm:
                 beat_tracker_used = "smart+beat_this"
-                downbeat_p = int(db_bt) % time_sig
+                downbeat_p = _project_downbeat(beats, beats_bt, int(db_bt), time_sig)
     elif click_h and neural_res is not None and not neural_res[3] and (0.85 <= neural_res[1] / max(1e-3, bpm_h) <= 1.18):
         beats_bt, bpm_bt, db_bt, _, ts_bt = neural_res
         err_h = _beat_grid_alignment_err(beats_h, probs, fps=FPS)
@@ -538,6 +555,7 @@ def process_audio_to_sng(
     else:
         beats, bpm, is_click = beats_h, bpm_h, click_h
         downbeat_p = _align_downbeat(beats, probs, fps=FPS)
+    beats, downbeat_p = ensure_beats_start_at_zero(beats, downbeat_p=downbeat_p, time_sig=time_sig)
     downbeat_tick = downbeat_p * RES
     to_tick = make_tick_converter(beats, res=RES)
     to_sec = make_sec_converter(beats, res=RES)
@@ -560,14 +578,15 @@ def process_audio_to_sng(
     if want_drums and sections_ev:
         probs = _apply_section_drum_dynamics(probs, sections_ev, beats, downbeat_p, fps=FPS)
     if active_drums_mode in ("v7_ens", "v8_ens", "v10_ens", "v11_ens", "v12_clean"):
+        d_cfg = get_drum_decoder_cfg(active_drums_mode)
+        d_cfg.setdefault("use_dynamic_gap", True)
         hits = probs_to_hits(
             probs,
             active_drum_thresholds,
             sensitivity=sensitivity,
             drumsep_envs=drum_extras.get("ds_envs"),
             bpm=bpm,
-            use_dynamic_gap=True,
-            **V7_DRUM_DECODER_CFG,
+            **d_cfg,
         )
     else:
         hits = probs_to_hits(probs, active_drum_thresholds, sensitivity=sensitivity, bpm=bpm, use_dynamic_gap=True)
@@ -1186,6 +1205,7 @@ def process_audio_to_sng(
     }
     d_tag = _d_tags.get(active_drums_mode, "Pro Drums + DrumSep" if drumsep_used else "Pro Drums")
     _g_tags = {
+        "v12_gen": "Guitar IA V12 (Transformer + YourMT3+)" if used_yourmt3 else "Guitar IA V12 (Transformer)",
         "ensemble_v10": "Guitar IA V10 (Split-Heads + YourMT3+ + Fretformer 2)",
         "ensemble_v8": "Guitar IA V8 (Split-Heads + YourMT3+)" if used_yourmt3 else "Guitar IA V8 (Split-Heads)",
         "ensemble_v7": "Guitar IA V7 (v1+v2+v3+v4+v6+v7+v5on)",

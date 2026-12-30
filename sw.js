@@ -1,6 +1,6 @@
-/* Caches the app itself so it opens offline and installs as an app. Songs and searches always go to the network. */
-const CACHE = 'chb-v6';
-const SHELL = ['./', 'index.html', 'app.js', 'analytics.js', 'community.js', 'core/chb-core.js', 'packs.js', 'fx.js', 'preview.js', 'autochart.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
+/* Caches the app itself so it opens offline and installs as an app. Songs and AI API calls always go to the network. */
+const CACHE = 'chb-v26-v12-modal';
+const SHELL = ['./', 'index.html', 'i18n.js', 'app.js', 'analytics.js', 'community.js', 'core/chb-core.js', 'packs.js', 'fx.js', 'preview.js', 'autochart.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -10,8 +10,7 @@ self.addEventListener('activate', e => {
 });
 self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
-  if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  // network first, so updates show up right away; the cache is the offline fallback
+  if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/') || url.pathname.startsWith('/ml/')) return;
   e.respondWith(
     fetch(e.request).then(r => {
       const copy = r.clone();

@@ -5,6 +5,7 @@ node_modules/
 # Python / ML workspace
 ml/.venv/
 ml/.venv_rocm/
+ml/data
 ml/data/
 ml/data_*/
 ml/checkpoints/
@@ -13,6 +14,8 @@ ml/__pycache__/
 **/__pycache__/
 *.pyc
 export_para_ia/
+HANDOFF_WINDOWS.md
+ml.zip
 *.tar
 *.tar.gz
 *.tar.zst

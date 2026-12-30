@@ -191,16 +191,62 @@ def collate_guitar_v12(items: Sequence[dict[str, Any] | None], max_tokens: int =
     if not valid:
         return None
     feats = collate_features([it["feats"] for it in valid])
+    if "raw_audio_i16" in valid[0]:
+        B = len(valid)
+        S_max = int(feats["enc_mask"].shape[1])
+        lens = [int(it["raw_audio_i16"].shape[0]) for it in valid]
+        L_max = max(max(lens), 2048)
+        a_pad = torch.zeros((B, L_max), dtype=torch.int16)
+        b_pad = torch.zeros((B, L_max), dtype=torch.int16)
+        eq_p = torch.zeros((B, 11), dtype=torch.float32)
+        edges = torch.zeros((B, S_max + 1), dtype=torch.float64)
+        for i, it in enumerate(valid):
+            li = lens[i]
+            if li > 0:
+                a_pad[i, :li] = torch.from_numpy(it["raw_audio_i16"])
+            bi = it["raw_bleed_i16"]
+            if bi is not None and bi.shape[0] > 0:
+                bl = min(int(bi.shape[0]), li)
+                b_pad[i, :bl] = torch.from_numpy(bi[:bl])
+            eq_p[i] = torch.from_numpy(it["raw_bleed_eq"])
+            ei = it["raw_slot_edges"]
+            edges[i, : ei.shape[0]] = torch.from_numpy(ei)
+        feats["raw_audio_i16"] = a_pad
+        feats["raw_bleed_i16"] = b_pad
+        feats["raw_audio_len"] = torch.tensor(lens, dtype=torch.long)
+        feats["raw_bleed_eq"] = eq_p
+        feats["raw_slot_edges"] = edges
     return feats, pad_token_batch([it["tokens"] for it in valid], max_len=max_tokens)
 
 
 # =================================================================================================
 # Dataset over real RB / RBN songs (supports both local catalog & unpacked cloud shard layouts)
 # =================================================================================================
-_AUDIO_EXTS = (".ogg", ".opus", ".flac", ".wav", ".mp3")
+_AUDIO_EXTS = (".pcm", ".ogg", ".opus", ".flac", ".wav", ".mp3")
 
 
 def _read_window(path: Path, t0: float, t1: float, sr: int = SAMPLE_RATE) -> np.ndarray:
+    if path.suffix.lower() != ".pcm":
+        pcm_alt = path.with_suffix(".pcm")
+        if pcm_alt.is_file():
+            path = pcm_alt
+    if path.suffix.lower() == ".pcm":
+        # Raw 44.1 kHz mono int16 PCM written by predecode_guitar_cache_to_pcm (~0.5ms seek+read vs ~46ms OGG)
+        total_samples = path.stat().st_size // 2
+        if total_samples <= 0:
+            return np.zeros(1, dtype=np.float32)
+        start_idx = min(max(0, int(t0 * SAMPLE_RATE)), max(0, total_samples - 1))
+        count = max(1, min(int((t1 - t0) * SAMPLE_RATE), total_samples - start_idx))
+        with open(path, "rb") as f:
+            f.seek(start_idx * 2)
+            raw = np.fromfile(f, dtype=np.int16, count=count)
+        x = raw.astype(np.float32) * (1.0 / 16384.0)
+        if sr != SAMPLE_RATE:
+            import librosa
+
+            x = librosa.resample(x, orig_sr=SAMPLE_RATE, target_sr=sr)
+        return x.astype(np.float32, copy=False)
+
     import soundfile as sf
 
     with sf.SoundFile(str(path)) as f:
@@ -213,6 +259,37 @@ def _read_window(path: Path, t0: float, t1: float, sr: int = SAMPLE_RATE) -> np.
 
         x = librosa.resample(x, orig_sr=fsr, target_sr=sr)
     return x.astype(np.float32)
+
+
+def _read_window_i16(path: Path, t0: float, t1: float, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """Fast zero-float-cast int16 (+6 dB headroom, scale=16384) audio window reader for GPU feature pipeline."""
+    if path.suffix.lower() != ".pcm":
+        pcm_alt = path.with_suffix(".pcm")
+        if pcm_alt.is_file():
+            path = pcm_alt
+    if path.suffix.lower() == ".pcm" and sr == SAMPLE_RATE:
+        total_samples = path.stat().st_size // 2
+        if total_samples <= 0:
+            return np.zeros(1, dtype=np.int16)
+        start_idx = min(max(0, int(t0 * SAMPLE_RATE)), max(0, total_samples - 1))
+        count = max(1, min(int((t1 - t0) * SAMPLE_RATE), total_samples - start_idx))
+        with open(path, "rb") as f:
+            f.seek(start_idx * 2)
+            return np.fromfile(f, dtype=np.int16, count=count)
+    x = _read_window(path, t0, t1, sr=sr)
+    return np.rint(np.clip(x, -1.9999, 1.9999) * 16384.0).astype(np.int16)
+
+
+def _align_bleed_i16(bleed: np.ndarray, target_len: int, rng: np.random.Generator) -> np.ndarray:
+    """Match `inject_synthetic_bleed_waveform` slice/tile alignment directly on int16 array (~0.05 ms)."""
+    bl = int(bleed.shape[0])
+    if bl == 0 or target_len <= 0:
+        return np.zeros(max(0, target_len), dtype=np.int16)
+    if bl >= target_len:
+        start = int(rng.integers(0, bl - target_len + 1))
+        return np.ascontiguousarray(bleed[start : start + target_len])
+    reps = (target_len + bl - 1) // max(1, bl)
+    return np.ascontiguousarray(np.tile(bleed, reps)[:target_len])
 
 
 def _load_ymt3_notes_json(path: Path) -> list[dict[str, Any]]:
@@ -292,6 +369,43 @@ def _resolve_guitar_song_paths(
     return chart_path, guitar_path, bleed_cands, is_sep
 
 
+def _preload_one_song_meta(
+    arg: tuple[dict[str, Any], Path, Path | None, Path | None, Path | None],
+) -> tuple[str, tuple[Path | None, Path | None, list[Path], bool], tuple | None, list[dict[str, Any]] | None]:
+    rec, root, guitar_sep_dir, residuals_dir, ymt3_cache_dir = arg
+    sid = rec["id"]
+    paths = _resolve_guitar_song_paths(
+        rec,
+        root,
+        guitar_sep_dir=guitar_sep_dir,
+        residuals_dir=residuals_dir,
+    )
+    chart_data = None
+    chart_p, g_p, _, _ = paths
+    if chart_p is not None and g_p is not None:
+        try:
+            from guitar_midi_parser import parse_chart_guitar, parse_rock_band_guitar
+
+            delay = float(rec.get("delay_sec") or 0.0)
+            if chart_p.suffix.lower() == ".chart":
+                events = parse_chart_guitar(chart_p, delay_sec=delay)["events"]
+            else:
+                events = parse_rock_band_guitar(chart_p, delay_sec=delay)["events"]
+            beats, db, ts = chart_beats_from_midi(chart_p, delay)
+            chart_data = (events, beats, db, ts)
+        except Exception:
+            chart_data = None
+    ymt3_data = None
+    if ymt3_cache_dir is not None:
+        yp = ymt3_cache_dir / f"{sid}.json"
+        if yp.is_file():
+            try:
+                ymt3_data = _load_ymt3_notes_json(yp)
+            except Exception:
+                ymt3_data = None
+    return sid, paths, chart_data, ymt3_data
+
+
 class GuitarV12Dataset(Dataset):
     """Samples one 4-8 bar block per item from the song at ``records[idx]`` (use with the RB/RBN weighted sampler)."""
 
@@ -307,6 +421,7 @@ class GuitarV12Dataset(Dataset):
         ref_prob: float = 0.35,
         seed: int = 1234,
         epoch_len: int | None = None,
+        raw_audio_for_gpu: bool = False,
     ):
         self.records = list(records)
         self.root = Path(songs_root)
@@ -324,8 +439,60 @@ class GuitarV12Dataset(Dataset):
         self.ref_prob = float(ref_prob)
         self.seed = int(seed)
         self.epoch_len = epoch_len or len(self.records)
+        self.raw_audio_for_gpu = bool(raw_audio_for_gpu)
+        # Full-catalog lossless in-RAM caches (~300 MB total for 3,800 songs; shared via Linux fork CoW)
+        self._paths_cache: dict[str, tuple[Path | None, Path | None, list[Path], bool]] = {}
         self._cache: dict[str, tuple] = {}
+        self._ymt3_cache: dict[str, list[dict[str, Any]] | None] = {}
         self._rng: np.random.Generator | None = None
+
+    def preload_metadata(self, workers: int = 8) -> dict[str, int]:
+        """Parse all unique MIDI/charts and YourMT3+ JSONs ONCE in parallel before DataLoader forks."""
+        import time
+        from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+
+        t0 = time.perf_counter()
+        uniq: dict[str, dict[str, Any]] = {}
+        for r in self.records:
+            uniq.setdefault(r["id"], r)
+
+        tasks = [
+            (r, self.root, self.guitar_sep_dir, self.residuals_dir, self.ymt3_cache_dir)
+            for r in uniq.values()
+        ]
+        n_ok = 0
+        n_ymt3 = 0
+        n_w = max(1, int(workers))
+
+        def _collect(results_iter):
+            nonlocal n_ok, n_ymt3
+            for sid, paths, chart_data, ymt3_data in results_iter:
+                self._paths_cache[sid] = paths
+                if chart_data is not None:
+                    self._cache[sid] = chart_data
+                    n_ok += 1
+                self._ymt3_cache[sid] = ymt3_data
+                if ymt3_data is not None:
+                    n_ymt3 += 1
+
+        if n_w > 1 and len(tasks) >= 16:
+            try:
+                with ProcessPoolExecutor(max_workers=n_w) as ex:
+                    _collect(ex.map(_preload_one_song_meta, tasks, chunksize=8))
+            except Exception:
+                with ThreadPoolExecutor(max_workers=n_w) as ex:
+                    _collect(ex.map(_preload_one_song_meta, tasks))
+        else:
+            with ThreadPoolExecutor(max_workers=n_w) as ex:
+                _collect(ex.map(_preload_one_song_meta, tasks))
+
+        dt = time.perf_counter() - t0
+        print(
+            f"[Guitar V12 Preload] Cached {n_ok}/{len(uniq)} MIDI/charts + {n_ymt3} YourMT3+ JSONs in {dt:.1f}s "
+            f"(shared across workers via CoW).",
+            flush=True,
+        )
+        return {"songs": len(uniq), "charts": n_ok, "ymt3": n_ymt3}
 
     def _get_rng(self) -> np.random.Generator:
         if self._rng is None:
@@ -337,8 +504,23 @@ class GuitarV12Dataset(Dataset):
     def __len__(self) -> int:
         return self.epoch_len
 
+    def _paths(self, rec: dict[str, Any]) -> tuple[Path | None, Path | None, list[Path], bool]:
+        sid = rec["id"]
+        cached = self._paths_cache.get(sid)
+        if cached is None:
+            cached = _resolve_guitar_song_paths(
+                rec,
+                self.root,
+                guitar_sep_dir=self.guitar_sep_dir,
+                residuals_dir=self.residuals_dir,
+            )
+            self._paths_cache[sid] = cached
+        return cached
+
     def _chart(self, rec: dict[str, Any], chart_path: Path):
-        if rec["id"] not in self._cache:
+        sid = rec["id"]
+        cached = self._cache.get(sid)
+        if cached is None:
             from guitar_midi_parser import parse_chart_guitar, parse_rock_band_guitar
 
             delay = float(rec.get("delay_sec") or 0.0)
@@ -347,16 +529,20 @@ class GuitarV12Dataset(Dataset):
             else:
                 events = parse_rock_band_guitar(chart_path, delay_sec=delay)["events"]
             beats, db, ts = chart_beats_from_midi(chart_path, delay)
-            self._cache = {rec["id"]: (events, beats, db, ts)}  # keep only the latest song (workers stay small)
-        return self._cache[rec["id"]]
+            cached = (events, beats, db, ts)
+            self._cache[sid] = cached
+        return cached
+
+    def _ymt3(self, sid: str) -> list[dict[str, Any]] | None:
+        if self.ymt3_cache_dir is None:
+            return None
+        if sid not in self._ymt3_cache:
+            yp = self.ymt3_cache_dir / f"{sid}.json"
+            self._ymt3_cache[sid] = _load_ymt3_notes_json(yp) if yp.is_file() else None
+        return self._ymt3_cache[sid]
 
     def _load_one(self, rec: dict[str, Any], rng: np.random.Generator) -> dict[str, Any] | None:
-        chart_path, g_path, bleed_cands, is_sep = _resolve_guitar_song_paths(
-            rec,
-            self.root,
-            guitar_sep_dir=self.guitar_sep_dir,
-            residuals_dir=self.residuals_dir,
-        )
+        chart_path, g_path, bleed_cands, is_sep = self._paths(rec)
         if chart_path is None or g_path is None:
             return None
 
@@ -368,22 +554,32 @@ class GuitarV12Dataset(Dataset):
         t0, t1 = beats[lo], beats[lo + nb]
         pad = 0.5
         off = max(0.0, t0 - pad)
-        seg = _read_window(g_path, off, t1 + pad)
+        win_end = t1 + pad
 
+        # Roll bleed probability BEFORE reading bleed audio from disk (bit-exact distribution, zero wasted I/O)
         eff_bleed_prob = self.sep_bleed_prob if is_sep else self.bleed_prob
-        bleed = None
-        if bleed_cands and eff_bleed_prob > 0.0:
+        apply_bleed = bool(bleed_cands and eff_bleed_prob > 0.0 and rng.random() < eff_bleed_prob)
+        b_path = None
+        if apply_bleed:
             b_path = bleed_cands[0] if len(bleed_cands) == 1 else bleed_cands[int(rng.integers(len(bleed_cands)))]
-            bleed = _read_window(b_path, off, t1 + pad)
 
         shifted_beats = [b - off for b in beats]
-        shifted_events = [dict(e, t=e["t"] - off) for e in events]
+        shifted_events = [
+            dict(e, t=e["t"] - off)
+            for e in events
+            if (off - 1.0) <= e["t"] <= (win_end + 0.5)
+        ]
 
+        raw_ymt3 = self._ymt3(rec["id"])
         ymt3 = None
-        if self.ymt3_cache_dir is not None:
-            yp = self.ymt3_cache_dir / f"{rec['id']}.json"
-            if yp.is_file():
-                ymt3 = [dict(n, start=float(n["start"]) - off, end=float(n["end"]) - off) for n in _load_ymt3_notes_json(yp)]
+        if raw_ymt3 is not None:
+            win_ymt3 = [
+                dict(n, start=float(n["start"]) - off, end=float(n["end"]) - off)
+                for n in raw_ymt3
+                if float(n["end"]) >= off and float(n["start"]) <= win_end
+            ]
+            # Preserve exact ymt3_present=True semantics during silent guitar breaks when raw_ymt3 was non-empty
+            ymt3 = win_ymt3 if (win_ymt3 or not raw_ymt3) else [{"start": -99.0, "end": -99.0, "pitch": 0, "amp": 0.0}]
 
         # Optional riff-reference context from an earlier block in the same song
         ref_tokens: list[int] | None = None
@@ -395,6 +591,41 @@ class GuitarV12Dataset(Dataset):
                 if prev_notes:
                     ref_tokens = slot_notes_to_tokens(prev_notes, prev_grid.n_slots)
 
+        if self.raw_audio_for_gpu:
+            from guitar_v12_gpu_feats import sample_bleed_eq_params
+
+            seg_i16 = _read_window_i16(g_path, off, win_end)
+            bleed_i16 = None
+            do_bleed = False
+            if b_path is not None and seg_i16.shape[0] >= 16:
+                raw_b = _read_window_i16(b_path, off, win_end)
+                if raw_b.shape[0] > 0:
+                    bleed_i16 = _align_bleed_i16(raw_b, int(seg_i16.shape[0]), rng)
+                    do_bleed = True
+            eq_params = sample_bleed_eq_params(rng, apply=do_bleed)
+
+            grid = build_block_grid(shifted_beats, lo, nb, ts, db)
+            roll, present, _ = slot_ymt3_features(ymt3, grid)
+            slot_notes = events_to_slot_notes(shifted_events, grid.slot_times, grid.end_time)
+            tokens = slot_notes_to_tokens(slot_notes, grid.n_slots)
+            slot_edges = np.concatenate([grid.slot_times, [grid.end_time]]).astype(np.float64)
+            # Placeholder `audio=None` is populated on GPU via GuitarAudioFeatureExtractorGPU
+            fdict = make_feature_dict(grid, np.zeros((0, 0), dtype=np.float32), roll, present, ref_tokens=ref_tokens)
+            fdict["audio"] = None
+            return {
+                "feats": fdict,
+                "tokens": tokens,
+                "n_notes": len(slot_notes),
+                "bleed": do_bleed,
+                "n_slots": grid.n_slots,
+                "raw_audio_i16": seg_i16,
+                "raw_bleed_i16": bleed_i16,
+                "raw_bleed_eq": eq_params,
+                "raw_slot_edges": slot_edges,
+            }
+
+        seg = _read_window(g_path, off, win_end)
+        bleed = _read_window(b_path, off, win_end) if b_path is not None else None
         return build_training_example(
             seg,
             shifted_events,
@@ -404,7 +635,7 @@ class GuitarV12Dataset(Dataset):
             rng,
             ymt3_notes=ymt3,
             bleed_audio=bleed,
-            bleed_prob=eff_bleed_prob,
+            bleed_prob=1.0 if apply_bleed else 0.0,
             block=block,
             ref_tokens=ref_tokens,
         )
@@ -425,3 +656,137 @@ class GuitarV12Dataset(Dataset):
 
                 logging.getLogger("guitar_v12_dataset").warning("skip %s: %s", rec.get("id"), exc)
         return None
+
+
+def predecode_guitar_cache_to_pcm(
+    data_root: Path,
+    *,
+    splits_path: Path | None = None,
+    delete_ogg: bool = True,
+    min_free_gb: float = 25.0,
+    workers: int | None = None,
+) -> dict[str, Any]:
+    """One-time parallel decode of OGG stems to 44.1 kHz mono int16 `.pcm` on local NVMe SSD.
+
+    Eliminates ~90 ms/sample of repeated OGG Vorbis decoding (~97x faster audio reads, 0% quality loss)
+    while enforcing a strict free-disk floor (`min_free_gb`) so Colab `/content` can never fill up.
+    """
+    import os
+    import shutil
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import soundfile as sf
+
+    root = Path(data_root)
+    t0 = time.perf_counter()
+
+    # Optional: skip residuals for val/blind splits (val uses bleed_prob=0.0 -> saves ~7.5 GB)
+    non_train_ids: set[str] = set()
+    if splits_path is not None and Path(splits_path).is_file():
+        sp_doc = json.loads(Path(splits_path).read_text(encoding="utf-8")).get("splits", {})
+        train_ids = set(sp_doc.get("train", []))
+        for k, v in sp_doc.items():
+            if k != "train":
+                non_train_ids.update(sid for sid in v if sid not in train_ids)
+
+    # Priority order: 1) guitar stems (used 100% of steps), 2) train non_guitar residuals (~80% of steps)
+    guitar_oggs: list[Path] = []
+    if (root / "cache" / "guitar_sep").is_dir():
+        guitar_oggs.extend(sorted((root / "cache" / "guitar_sep").glob("*.ogg")))
+    if (root / "raw_songs").is_dir():
+        guitar_oggs.extend(sorted((root / "raw_songs").glob("*/guitar.ogg")))
+
+    bleed_oggs: list[Path] = []
+    if (root / "cache" / "residuals").is_dir():
+        for p in sorted((root / "cache" / "residuals").glob("*_non_guitar.ogg")):
+            sid = p.stem.removesuffix("_non_guitar")
+            if sid not in non_train_ids:
+                bleed_oggs.append(p)
+
+    all_targets = guitar_oggs + bleed_oggs
+    min_free_bytes = int(min_free_gb * (1024 ** 3))
+    stop_flag = threading.Event()
+    disk_lock = threading.Lock()
+    stats = {"converted": 0, "skipped_existing": 0, "skipped_disk": 0, "failed": 0, "bytes_written": 0}
+
+    def _convert_one(ogg_p: Path) -> str:
+        pcm_p = ogg_p.with_suffix(".pcm")
+        if pcm_p.is_file() and pcm_p.stat().st_size > 0:
+            if delete_ogg and ogg_p.is_file():
+                ogg_p.unlink(missing_ok=True)
+            return "existing"
+        if stop_flag.is_set():
+            return "disk"
+        with disk_lock:
+            if shutil.disk_usage(root).free < min_free_bytes:
+                stop_flag.set()
+                return "disk"
+        tmp_p = ogg_p.with_suffix(".pcm.tmp")
+        try:
+            x, fsr = sf.read(str(ogg_p), dtype="float32", always_2d=True)
+            mono = x.mean(axis=1)
+            if fsr != SAMPLE_RATE:
+                import librosa
+
+                mono = librosa.resample(mono, orig_sr=fsr, target_sr=SAMPLE_RATE)
+            i16 = np.rint(np.clip(mono, -1.9999, 1.9999) * 16384.0).astype(np.int16)
+            i16.tofile(str(tmp_p))
+            os.replace(tmp_p, pcm_p)
+            n_bytes = pcm_p.stat().st_size
+            if delete_ogg:
+                ogg_p.unlink(missing_ok=True)
+            return f"ok:{n_bytes}"
+        except Exception:
+            tmp_p.unlink(missing_ok=True)
+            return "fail"
+
+    n_workers = workers or min(12, max(2, os.cpu_count() or 4))
+    print(
+        f"[PCM Pre-Decode] Decoding up to {len(all_targets)} OGGs ({len(guitar_oggs)} guitar + {len(bleed_oggs)} bleed) "
+        f"with {n_workers} threads (min_free={min_free_gb:.0f} GB)...",
+        flush=True,
+    )
+    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+        futs = [ex.submit(_convert_one, p) for p in all_targets]
+        for idx, fut in enumerate(as_completed(futs), 1):
+            res = fut.result()
+            if res.startswith("ok:"):
+                stats["converted"] += 1
+                stats["bytes_written"] += int(res.split(":", 1)[1])
+            elif res == "existing":
+                stats["skipped_existing"] += 1
+            elif res == "disk":
+                stats["skipped_disk"] += 1
+            else:
+                stats["failed"] += 1
+            if idx % 1000 == 0 or idx == len(all_targets):
+                free_gb = shutil.disk_usage(root).free / (1024 ** 3)
+                print(
+                    f"  [PCM] {idx}/{len(all_targets)} | conv={stats['converted']} exist={stats['skipped_existing']} "
+                    f"disk_skip={stats['skipped_disk']} fail={stats['failed']} | "
+                    f"written={stats['bytes_written']/(1024**3):.1f} GB | free={free_gb:.1f} GB ({time.perf_counter()-t0:.0f}s)",
+                    flush=True,
+                )
+    stats["elapsed_sec"] = round(time.perf_counter() - t0, 1)
+    return stats
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Pre-decode Guitar V12 OGG cache to 44.1 kHz int16 .pcm for fast training.")
+    ap.add_argument("--predecode-root", type=Path, required=True)
+    ap.add_argument("--splits", type=Path, default=None)
+    ap.add_argument("--keep-ogg", action="store_true")
+    ap.add_argument("--min-free-gb", type=float, default=25.0)
+    ap.add_argument("--workers", type=int, default=None)
+    ns = ap.parse_args()
+    summary = predecode_guitar_cache_to_pcm(
+        ns.predecode_root,
+        splits_path=ns.splits,
+        delete_ogg=not ns.keep_ogg,
+        min_free_gb=ns.min_free_gb,
+        workers=ns.workers,
+    )
+    print(json.dumps(summary, indent=2), flush=True)

@@ -1,13 +1,13 @@
 {
-  "name": "CH Buscador",
-  "short_name": "CH Buscador",
-  "description": "Busca canciones para Clone Hero y crea los niveles Fácil, Medio y Difícil que les falten.",
+  "name": "CH AI Studio · by acloshh",
+  "short_name": "CH AI Studio",
+  "description": "Crea charts de Clone Hero con IA V12 (Pro Drums V12, Guitar Transformer V12, BS-Roformer) y busca canciones con niveles EMHX automáticos. Por acloshh.",
   "lang": "es",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#0a090b",
-  "theme_color": "#0a090b",
+  "background_color": "#070910",
+  "theme_color": "#070910",
   "icons": [
     { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
     { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },

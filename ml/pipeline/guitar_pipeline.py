@@ -53,9 +53,9 @@ V7_GUITAR_DECODER_CFG = {
 GUITAR_MODE_V12_GEN = "v12_gen"
 LEGACY_GUITAR_MODES = ("v1234", "v1_v4", "v12346", "v146", "v12346_v5on", "v7_ens", "v8_ens", "v10_ens")
 V12_GEN_N_CANDIDATES = 8
-V12_GEN_BLOCK_BARS = 8
-V12_GEN_TOP_P = 0.92
-V12_GEN_TEMPERATURE = 0.9
+V12_GEN_BLOCK_BARS = 6
+V12_GEN_TOP_P = 0.85
+V12_GEN_TEMPERATURE = 0.45
 
 V8_YOURMT3_FUSE_WEIGHTS = (1.0, 0.35)
 # V9 Neural Bass v1 (verified +29.47 pts over DSP on 4-slice Blind: 75.74% vs 46.27%, onset_th calibrated on Dev)
@@ -375,22 +375,59 @@ def run_guitar_v12_gen(
     }
     if len(beats) < 2 or lead_mono is None or len(lead_mono) < SAMPLE_RATE:
         return [], info
-    stem = compute_stem_features(np.asarray(lead_mono, dtype=np.float32), sr=SAMPLE_RATE, hop=HOP_LENGTH)
+    mono_arr = np.asarray(lead_mono, dtype=np.float32)
     blocks = segment_beats_into_blocks(len(beats), downbeat_p, time_sig, block_bars)
     memory = RiffMemory()
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     if device != "cpu":
         gen = torch.Generator(device=device).manual_seed(int(seed))
     ymt3_sorted = sorted(ymt3_notes, key=lambda n: n["start"]) if ymt3_notes else None
+    song_peak = float(np.max(np.abs(mono_arr))) if mono_arr.size else 0.0
+    song_rms = float(np.sqrt(np.mean(mono_arr * mono_arr))) if mono_arr.size else 0.0
     notes: list[dict] = []
     score_acc: list[float] = []
     for bi, (lo, nb) in enumerate(blocks):
-        grid = build_block_grid(beats, lo, nb, time_sig, downbeat_p, bpm=bpm)
+        # Match exact training distribution: per-block peak/log-Mel/onset/RMS normalization (+0.5s pad)
+        t0, t1 = float(beats[lo]), float(beats[lo + nb])
+        c0 = max(0, int(t0 * SAMPLE_RATE))
+        c1 = min(len(mono_arr), max(c0 + 1, int(t1 * SAMPLE_RATE)))
+        core_seg = mono_arr[c0:c1]
+        core_pk = float(np.max(np.abs(core_seg))) if core_seg.size else 0.0
+        core_rms = float(np.sqrt(np.mean(core_seg * core_seg))) if core_seg.size else 0.0
+        has_core_ymt3 = bool(
+            ymt3_sorted
+            and any(float(n["end"]) >= t0 and float(n["start"]) <= t1 for n in ymt3_sorted)
+        )
+        # Prevent per-block peak normalization from amplifying digital silence / -55 dB bleed (e.g. lead-in pickup beat)
+        if not has_core_ymt3 and core_pk < max(0.008, 0.02 * song_peak) and core_rms < max(0.002, 0.025 * song_rms):
+            info["zero_violation_blocks"] += 1
+            if on_progress:
+                on_progress(bi + 1, len(blocks))
+            continue
+        off = max(0.0, t0 - 0.5)
+        win_end = t1 + 0.5
+        i0 = max(0, int(off * SAMPLE_RATE))
+        i1 = min(len(mono_arr), max(i0 + 2048, int(win_end * SAMPLE_RATE)))
+        seg = mono_arr[i0:i1]
+        stem_block = compute_stem_features(seg, sr=SAMPLE_RATE, hop=HOP_LENGTH)
+        shifted_beats = [float(b) - off for b in beats]
+        grid_local = build_block_grid(shifted_beats, lo, nb, time_sig, downbeat_p, bpm=bpm)
+        grid_full = build_block_grid(beats, lo, nb, time_sig, downbeat_p, bpm=bpm)
+        if ymt3_sorted is not None:
+            win_ymt3 = [
+                dict(n, start=float(n["start"]) - off, end=float(n["end"]) - off)
+                for n in ymt3_sorted
+                if float(n["end"]) >= off and float(n["start"]) <= win_end
+            ]
+            # Preserve exact ymt3_present=True semantics during silent guitar breaks
+            block_ymt3 = win_ymt3 if (win_ymt3 or not ymt3_sorted) else [{"start": -99.0, "end": -99.0, "pitch": 0, "amp": 0.0}]
+        else:
+            block_ymt3 = None
         res_b = best_of_n_block(
-            model, stem, ymt3_sorted, grid, memory,
+            model, stem_block, block_ymt3, grid_local, memory,
             n=n_candidates, top_p=top_p, temperature=temperature, device=device, generator=gen,
         )
-        notes.extend(slot_notes_to_chart_notes(res_b.notes, grid, res=res))
+        notes.extend(slot_notes_to_chart_notes(res_b.notes, grid_full, res=res))
         win = res_b.scores[res_b.winner]
         score_acc.append(win.total)
         info["zero_violation_blocks"] += int(win.violations == 0)

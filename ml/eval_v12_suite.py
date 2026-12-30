@@ -66,7 +66,11 @@ def drum_events_to_class_times(events: Any) -> list[np.ndarray]:
         if isinstance(item, dict):
             t = float(item["t"])
             if "cls" in item:
-                cls = int(item["cls"])
+                raw_cls = item["cls"]
+                if isinstance(raw_cls, str):
+                    cls = DRUM_CLASSES.index(raw_cls) if raw_cls in DRUM_CLASSES else -1
+                else:
+                    cls = int(raw_cls)
             elif "class_idx" in item:
                 cls = int(item["class_idx"])
             elif "lane" in item:

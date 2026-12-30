@@ -21,6 +21,10 @@ log = logging.getLogger("cloud_utils")
 AUDIO_EXTS = (".ogg", ".opus", ".flac", ".wav", ".mp3", ".m4a")
 
 
+def _is_cuda_device(device: str | torch.device) -> bool:
+    return str(device).startswith("cuda")
+
+
 def configure_cuda_speed(device: str) -> dict[str, Any]:
     """Enable TF32 + cuDNN benchmark on CUDA and return runtime hardware summary."""
     info: dict[str, Any] = {
@@ -31,9 +35,10 @@ def configure_cuda_speed(device: str) -> dict[str, Any]:
         "vram_gb": 0.0,
         "tf32_enabled": False,
     }
-    if device == "cuda" and torch.cuda.is_available():
+    if _is_cuda_device(device) and torch.cuda.is_available():
         try:
-            props = torch.cuda.get_device_properties(0)
+            dev_idx = torch.device(device).index or 0
+            props = torch.cuda.get_device_properties(dev_idx)
             info["gpu_name"] = str(props.name)
             info["vram_gb"] = round(float(props.total_memory) / (1024.0**3), 2)
         except Exception as exc:
@@ -50,14 +55,17 @@ def configure_cuda_speed(device: str) -> dict[str, Any]:
                 info["tf32_enabled"] = True
             except Exception as exc:
                 log.warning("Could not enable TF32: %s", exc)
-        torch.backends.cudnn.benchmark = True
+            torch.backends.cudnn.benchmark = True
+        else:
+            # On AMD ROCm/HIP, cudnn.benchmark=True triggers 30+ min MIOpen exhaustive searches on MDXC convs.
+            torch.backends.cudnn.benchmark = False
     return info
 
 
 def resolve_amp_config(device: str, precision: str = "bf16") -> tuple[torch.dtype, bool, bool]:
     """Return (autocast_dtype, use_autocast, use_grad_scaler) safely for CUDA/ROCm/CPU."""
     prec = str(precision or "bf16").lower()
-    if device != "cuda" or not torch.cuda.is_available():
+    if not _is_cuda_device(device) or not torch.cuda.is_available():
         return torch.float32, False, False
     if prec == "fp32":
         return torch.float32, False, False
@@ -78,7 +86,7 @@ def auto_num_workers(requested: int | None = None, *, device: str = "cuda", max_
     """Resolve DataLoader num_workers automatically based on CPU count and target device."""
     if requested is not None and int(requested) >= 0:
         return int(requested)
-    if device != "cuda":
+    if not _is_cuda_device(device):
         return 0
     cpus = os.cpu_count() or 4
     return int(max(2, min(max_workers, cpus - 2)))
@@ -117,7 +125,7 @@ def maybe_compile_model(
     mode: str = "default",
 ) -> tuple[nn.Module, bool]:
     """Attempt torch.compile with a guaranteed safe fallback to eager mode."""
-    if not enabled or device != "cuda" or not hasattr(torch, "compile"):
+    if not enabled or not _is_cuda_device(device) or not hasattr(torch, "compile"):
         return model, False
     if getattr(torch.version, "hip", None):
         log.info("Skipping torch.compile on ROCm/HIP; using eager mode")
@@ -194,12 +202,15 @@ def atomic_write_json(payload: Any, path: Path) -> None:
     os.replace(tmp, path)
 
 
-def atomic_save_npz(path: Path, **arrays: Any) -> None:
-    """Atomically write an uncompressed `.npz` archive via `.tmp.npz` and rename."""
+def atomic_save_npz(path: Path, *, compressed: bool = False, **arrays: Any) -> None:
+    """Atomically write an `.npz` archive (optionally zlib-compressed) via `.tmp.npz` and rename."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.stem + ".tmp.npz")
-    np.savez(str(tmp), **arrays)
+    if compressed:
+        np.savez_compressed(str(tmp), **arrays)
+    else:
+        np.savez(str(tmp), **arrays)
     os.replace(tmp, path)
 
 
@@ -292,6 +303,30 @@ def write_audio_ogg(audio: np.ndarray, out_path: Path, sr: int = 44100, quality:
     data_nc = np.clip(np.nan_to_num(data_nc, nan=0.0, posinf=0.0, neginf=0.0), -0.999, 0.999)
 
     tmp = out_path.with_name(out_path.stem + ".tmp" + out_path.suffix)
+    ff = os.environ.get("CHB_FFMPEG") or shutil.which("ffmpeg")
+
+    # Prefer ffmpeg for Ogg Vorbis: avoids libsndfile 1.2.x Vorbis SIGSEGV on long buffers and honors `quality`.
+    if out_path.suffix.lower() == ".ogg" and ff:
+        n_ch = 1 if data_nc.ndim == 1 else int(data_nc.shape[1])
+        cmd = [
+            ff, "-v", "error", "-y",
+            "-f", "f32le", "-ar", str(int(sr)), "-ac", str(n_ch), "-i", "pipe:0",
+            "-c:a", "libvorbis", "-q:a", str(int(quality)),
+            str(tmp),
+        ]
+        proc = subprocess.run(
+            cmd,
+            input=np.ascontiguousarray(data_nc, dtype=np.float32).tobytes(),
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+            os.replace(tmp, out_path)
+            return
+        tmp.unlink(missing_ok=True)
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg failed writing {out_path}: {err}")
+
     try:
         import soundfile as sf
 
@@ -302,25 +337,10 @@ def write_audio_ogg(audio: np.ndarray, out_path: Path, sr: int = 44100, quality:
         os.replace(tmp, out_path)
         return
     except Exception as exc:
-        log.debug("soundfile write fallback to ffmpeg for %s: %s", out_path.name, exc)
         tmp.unlink(missing_ok=True)
-
-    ff = os.environ.get("CHB_FFMPEG") or shutil.which("ffmpeg")
-    if not ff:
-        raise RuntimeError(f"Failed writing {out_path} via soundfile and ffmpeg is not in PATH.")
-    n_ch = 1 if data_nc.ndim == 1 else int(data_nc.shape[1])
-    cmd = [
-        ff, "-v", "error", "-y",
-        "-f", "f32le", "-ar", str(int(sr)), "-ac", str(n_ch), "-i", "pipe:0",
-        "-c:a", "libvorbis", "-q:a", str(int(quality)),
-        str(tmp),
-    ]
-    proc = subprocess.run(cmd, input=np.ascontiguousarray(data_nc, dtype=np.float32).tobytes(), capture_output=True, check=False)
-    if proc.returncode != 0 or not tmp.is_file():
-        tmp.unlink(missing_ok=True)
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg failed writing {out_path}: {err}")
-    os.replace(tmp, out_path)
+        if not ff:
+            raise RuntimeError(f"Failed writing {out_path} via soundfile ({exc}) and ffmpeg is not in PATH.") from exc
+        raise
 
 
 def load_audio_stereo(paths: list[Path], target_sr: int = 44100) -> np.ndarray:
