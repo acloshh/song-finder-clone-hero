@@ -103,8 +103,9 @@ const KOFI_URL = 'https://ko-fi.com/acloshh';
 const DEFAULT_CLOUD_API_URL = 'https://santitornau--ch-ai-studio-v12-web.us-east.modal.run';
 const LOCAL_API_URL = 'http://127.0.0.1:8080';
 
-let aiInfo = null;          // populated when Local or Cloud FastAPI V12 backend is active
-let aiBaseUrl = '';         // '' = same-origin, or 'http://127.0.0.1:8080' / 'https://...modal.run'
+let aiInfo = null;          // populated when Local or custom Cloud FastAPI backend is active
+let aiBaseUrl = '';         // '' = same-origin, or 'http://127.0.0.1:8080' / custom URL
+let webgpuInfo = null;      // populated when Browser WebGPU/WASM ONNX engine is available
 
 function cleanApiUrl(u) { return String(u || '').trim().replace(/\/+$/, ''); }
 function apiUrl(path) { return aiBaseUrl ? `${aiBaseUrl}${path}` : path; }
@@ -124,11 +125,67 @@ async function probeAiServer(base, timeoutMs = 2000) {
   }
 }
 
+function renderWebGpuState(wg) {
+  aiInfo = null;
+  const isGpu = wg.backend === 'webgpu';
+  const backendLabel = isGpu ? 'WebGPU' : 'WASM CPU';
+  const cachedMb = (wg.cachedBytes || 0) / 1048576;
+  const cacheStr = cachedMb >= 20
+    ? tr('banner_webgpu_cache_ok', { mb: Math.round(cachedMb) })
+    : tr('banner_webgpu_cache_dl');
+  const vars = { backend: backendLabel, cache: cacheStr };
+  const kofiHref = esc(KOFI_URL);
+
+  const pill = $('#enginePill');
+  if (pill) {
+    pill.classList.remove('live', 'cloud', 'webgpu');
+    pill.classList.add('webgpu');
+    $('#enginePillText').textContent = isGpu ? tr('nav_engine_webgpu') : tr('nav_engine_wasm');
+  }
+  const lbox = $('#localStatusBox');
+  if (lbox) {
+    lbox.className = 'ai-banner cloud';
+    $('#localStatusText').innerHTML = tr('loc_status_webgpu', vars);
+  }
+  $('#webgpuClearCacheBtn')?.classList.toggle('hidden', cachedMb < 5);
+
+  const banner = $('#aiBanner');
+  if (banner) {
+    banner.className = 'ai-banner cloud';
+    banner.innerHTML = `<span>${tr('banner_webgpu_ac', vars)}</span><span class="row" style="gap:8px"><a href="${kofiHref}" target="_blank" rel="noopener">☕ Ko-fi</a></span>`;
+    banner.classList.remove('hidden');
+  }
+  const cdBanner = $('#cdAiBanner');
+  if (cdBanner) {
+    cdBanner.className = 'ai-banner cloud';
+    cdBanner.innerHTML = `<span>${tr('banner_webgpu_cd', vars)}</span><span class="row" style="gap:8px"><a href="${kofiHref}" target="_blank" rel="noopener">☕ Ko-fi</a></span>`;
+    cdBanner.classList.remove('hidden');
+  }
+  if ($('#cdBadge')) $('#cdBadge').textContent = tr('cd_badge_pill');
+  if ($('#acModeBadge')) $('#acModeBadge').classList.add('hidden');
+  $('#acAiOpts')?.classList.remove('hidden');
+  $('#acStemsWrap')?.classList.add('hidden');
+  $('#acStudioWrap')?.classList.add('hidden');
+  $('#cdSaveStemWrap')?.classList.add('hidden');
+  const useAiWrap = $('#acUseAiWrap');
+  if (useAiWrap) {
+    const inp = useAiWrap.querySelector('#acUseAi');
+    if (inp) {
+      const checked = inp.checked;
+      useAiWrap.textContent = '';
+      inp.checked = checked;
+      useAiWrap.append(inp, ' ' + tr('ac_use_ai'));
+    }
+  }
+  if ($('#addDrumsLabel')) $('#addDrumsLabel').textContent = tr('prefs_drums_ai');
+}
+
 function renderOfflineAiState() {
+  if (webgpuInfo && webgpuInfo.ready) { renderWebGpuState(webgpuInfo); return; }
   aiInfo = null;
   const pill = $('#enginePill');
   if (pill) {
-    pill.classList.remove('live', 'cloud');
+    pill.classList.remove('live', 'cloud', 'webgpu');
     $('#enginePillText').textContent = tr('nav_engine_offline');
   }
   const lbox = $('#localStatusBox');
@@ -136,6 +193,7 @@ function renderOfflineAiState() {
     lbox.className = 'ai-banner warn';
     $('#localStatusText').innerHTML = tr('loc_status_off');
   }
+  $('#webgpuClearCacheBtn')?.classList.add('hidden');
   const banner = $('#aiBanner');
   if (banner) {
     banner.className = 'ai-banner warn';
@@ -168,7 +226,7 @@ function renderAiStatusUi(info) {
 
   const pill = $('#enginePill');
   if (pill) {
-    pill.classList.remove('live', 'cloud');
+    pill.classList.remove('live', 'cloud', 'webgpu');
     pill.classList.add(isCloud ? 'cloud' : 'live');
     $('#enginePillText').textContent = isCloud
       ? tr('nav_engine_cloud', { rem: vars.remU, lim: vars.limU })
@@ -180,6 +238,7 @@ function renderAiStatusUi(info) {
     lbox.className = isCloud ? 'ai-banner cloud' : 'ai-banner';
     $('#localStatusText').innerHTML = isCloud ? tr('loc_status_cloud', vars) : tr('loc_status_local', vars);
   }
+  $('#webgpuClearCacheBtn')?.classList.toggle('hidden', !webgpuInfo || (webgpuInfo.cachedBytes || 0) < 5 * 1048576);
 
   const banner = $('#aiBanner');
   if (banner) {
@@ -196,6 +255,8 @@ function renderAiStatusUi(info) {
   if ($('#cdBadge')) $('#cdBadge').textContent = tr('cd_badge_pill');
   if ($('#acModeBadge')) $('#acModeBadge').classList.add('hidden');
   $('#acAiOpts')?.classList.remove('hidden');
+  $('#acStemsWrap')?.classList.remove('hidden');
+  $('#cdSaveStemWrap')?.classList.remove('hidden');
   if ($('#acStudioWrap')) $('#acStudioWrap').classList.toggle('hidden', !info.studio_mode_ready);
   const useAiWrap = $('#acUseAiWrap');
   if (useAiWrap) {
@@ -216,16 +277,24 @@ async function initAiStatus(explicitUrl = null) {
   const savedUrl = explicitUrl !== null ? cleanApiUrl(explicitUrl) : cleanApiUrl(store.get('ai-url', ''));
   if ($('#aiServerUrl') && explicitUrl === null) $('#aiServerUrl').value = savedUrl;
 
+  // Probe Browser WebGPU/WASM availability in parallel (instant < 20ms)
+  if (window.CHB_WEBGPU) {
+    webgpuInfo = await window.CHB_WEBGPU.probe().catch(() => null);
+  }
+
   const isLocalHost = /^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(location.hostname);
   const candidates = [];
   if (savedUrl) {
-    candidates.push({ base: savedUrl, ms: 4500 });
+    candidates.push({ base: savedUrl, ms: 8000 });
   } else if (isLocalHost && location.protocol.startsWith('http')) {
     candidates.push({ base: '', ms: 1800 });
   } else {
-    candidates.push({ base: LOCAL_API_URL, ms: 2500 });
-    candidates.push({ base: 'http://localhost:8080', ms: 1800 });
-    if (DEFAULT_CLOUD_API_URL) candidates.push({ base: cleanApiUrl(DEFAULT_CLOUD_API_URL), ms: 35000 });
+    candidates.push({ base: LOCAL_API_URL, ms: 1800 });
+    candidates.push({ base: 'http://localhost:8080', ms: 1200 });
+    // Only probe cloud fallback if browser doesn't support WebGPU/WASM engine
+    if ((!webgpuInfo || !webgpuInfo.ready) && DEFAULT_CLOUD_API_URL) {
+      candidates.push({ base: cleanApiUrl(DEFAULT_CLOUD_API_URL), ms: 35000 });
+    }
   }
 
   let found = null, foundBase = '';
@@ -321,6 +390,17 @@ async function enrichBytes(s, raw, flags, onStep = () => { }) {
         const { data } = await runAiJob('/api/ai/drums', fd, msg => onStep(msg), 'json');
         if (data.hits && data.hits.length && CHB.addDrumTrack(sng, data.hits)) {
           extras.drums = data.fromStems ? 'stems' : 'added';
+          changed = true;
+        } else extras.drums = 'none';
+      } catch { extras.drums = 'none'; }
+    } else if (webgpuInfo && webgpuInfo.ready && window.CHB_WEBGPU) {
+      onStep(tr('step_ai_drums'));
+      try {
+        const outBytes = await window.CHB_WEBGPU.enrichSngWithDrums(raw, msg => onStep(msg));
+        if (outBytes) {
+          const enriched = CHB.readSng(outBytes);
+          sng.meta = enriched.meta; sng.files = enriched.files;
+          extras.drums = 'added';
           changed = true;
         } else extras.drums = 'none';
       } catch { extras.drums = 'none'; }
@@ -900,15 +980,10 @@ async function createFromAudio() {
   $('#acQuotaAlert')?.classList.add('hidden');
   const t0 = performance.now();
   try {
-    // If cloud/local backend wasn't awake yet when the page loaded, wake it now instead of silently falling back to browser heuristic
-    if ((!aiInfo || !aiInfo.ready) && (!$('#acUseAi') || $('#acUseAi').checked)) {
-      $('#acProgText').textContent = tr('ai_waking');
-      $('#acProgBar').style.width = '5%';
-      await initAiStatus().catch(() => null);
-    }
-    const useAi = !!(aiInfo && aiInfo.ready && (!$('#acUseAi') || $('#acUseAi').checked));
+    const useServerAi = !!(aiInfo && aiInfo.ready && (!$('#acUseAi') || $('#acUseAi').checked));
+    const useWebGpu = !!(!useServerAi && webgpuInfo && webgpuInfo.ready && window.CHB_WEBGPU && (!$('#acUseAi') || $('#acUseAi').checked));
     let r;
-    if (useAi) {
+    if (useServerAi) {
       const fd = new FormData();
       fd.append('file', acFile, acFile.name);
       fd.append('name', name);
@@ -933,6 +1008,35 @@ async function createFromAudio() {
         solos: summary.solos || 0,
         hopos: summary.hopos || 0,
         duration: summary.duration || 1,
+        drumHits: summary.drumHits || 0,
+        cymbals: summary.cymbals || 0,
+        toms: summary.toms || 0,
+        usedAi: true,
+      };
+    } else if (useWebGpu) {
+      const { bytes, summary } = await window.CHB_WEBGPU.runAudioToChart(acFile, {
+        name,
+        artist,
+        drums: $('#acDrums').checked,
+        bass: !$('#acBass') || $('#acBass').checked,
+        sensitivity: 2,
+        bpmOverride: $('#acBpm')?.value.trim() || null,
+      }, (text, f) => {
+        $('#acProgText').textContent = text;
+        $('#acProgBar').style.width = Math.round(f * 100) + '%';
+      });
+      // Refresh cached model size badge after first download
+      webgpuInfo = await window.CHB_WEBGPU.probe().catch(() => webgpuInfo);
+      renderAiStatusUi(aiInfo);
+      r = {
+        bytes,
+        bpm: summary.bpm || 120,
+        notes: summary.guitarNotes || summary.drumHits || 0,
+        bassNotes: summary.bassNotes || 0,
+        sections: 0,
+        solos: 0,
+        hopos: 0,
+        duration: Math.max(1, (CHB.readSng(bytes).meta.find(m => m[0] === 'song_length')?.[1] || 1000) / 1000),
         drumHits: summary.drumHits || 0,
         cymbals: summary.cymbals || 0,
         toms: summary.toms || 0,
@@ -1230,7 +1334,9 @@ function clearCommunityFiles() {
 async function runCommunityDrumsInject() {
   if (!cdFiles.length) return;
   $('#cdQuotaAlert')?.classList.add('hidden');
-  if (!aiInfo || !aiInfo.ready) {
+  const useServerAi = !!(aiInfo && aiInfo.ready);
+  const useWebGpu = !!(!useServerAi && webgpuInfo && webgpuInfo.ready && window.CHB_WEBGPU);
+  if (!useServerAi && !useWebGpu) {
     $('#cdProg').classList.remove('hidden');
     $('#cdProgText').textContent = tr('cd_need_ai');
     $('#cdProgBar').style.width = '0%';
@@ -1239,26 +1345,46 @@ async function runCommunityDrumsInject() {
   $('#cdGo').disabled = true;
   $('#cdProg').classList.remove('hidden');
   $('#cdResult').classList.add('hidden');
-  $('#cdProgText').textContent = tr('cd_uploading');
-  $('#cdProgBar').style.width = '8%';
+  $('#cdProgText').textContent = useWebGpu ? 'Iniciando IA WebGPU en tu navegador…' : tr('cd_uploading');
+  $('#cdProgBar').style.width = '4%';
   const t0 = performance.now();
 
   try {
-    const fd = new FormData();
-    for (const f of cdFiles) fd.append('files', f, f.name);
-    fd.append('sensitivity', $('#cdSens').value || '2');
-    fd.append('include_emhx', $('#cdEmhx').checked ? 'true' : 'false');
-    fd.append('guitar_emhx', (!$('#cdGuitarEmhx') || $('#cdGuitarEmhx').checked) ? 'true' : 'false');
-    fd.append('add_bass', (!$('#cdAddBass') || $('#cdAddBass').checked) ? 'true' : 'false');
-    fd.append('save_drums_stem', $('#cdSaveStem').checked ? 'true' : 'false');
     const outputMode = $('#cdOutputMode').value || 'zip_full';
-    fd.append('output_mode', outputMode);
-    fd.append('folder_label', cdFolderLabel || '');
-
-    const { data, summary } = await runAiJob('/api/ai/inject-drums', fd, (text, f) => {
-      $('#cdProgText').textContent = text;
-      $('#cdProgBar').style.width = Math.round(f * 100) + '%';
-    }, 'bytes');
+    let data, summary;
+    if (useServerAi) {
+      const fd = new FormData();
+      for (const f of cdFiles) fd.append('files', f, f.name);
+      fd.append('sensitivity', $('#cdSens').value || '2');
+      fd.append('include_emhx', $('#cdEmhx').checked ? 'true' : 'false');
+      fd.append('guitar_emhx', (!$('#cdGuitarEmhx') || $('#cdGuitarEmhx').checked) ? 'true' : 'false');
+      fd.append('add_bass', (!$('#cdAddBass') || $('#cdAddBass').checked) ? 'true' : 'false');
+      fd.append('save_drums_stem', $('#cdSaveStem').checked ? 'true' : 'false');
+      fd.append('output_mode', outputMode);
+      fd.append('folder_label', cdFolderLabel || '');
+      const res = await runAiJob('/api/ai/inject-drums', fd, (text, f) => {
+        $('#cdProgText').textContent = text;
+        $('#cdProgBar').style.width = Math.round(f * 100) + '%';
+      }, 'bytes');
+      data = res.data;
+      summary = res.summary;
+    } else {
+      const res = await window.CHB_WEBGPU.runCommunityInject(cdFiles, {
+        sensitivity: Number($('#cdSens').value || 2),
+        includeEmhx: $('#cdEmhx').checked,
+        guitarEmhx: !$('#cdGuitarEmhx') || $('#cdGuitarEmhx').checked,
+        addBass: !$('#cdAddBass') || $('#cdAddBass').checked,
+        outputMode,
+        folderLabel: cdFolderLabel || '',
+      }, (text, f) => {
+        $('#cdProgText').textContent = text;
+        $('#cdProgBar').style.width = Math.round(f * 100) + '%';
+      });
+      data = res.data;
+      summary = res.summary;
+      webgpuInfo = await window.CHB_WEBGPU.probe().catch(() => webgpuInfo);
+      renderAiStatusUi(aiInfo);
+    }
 
     const secs = ((performance.now() - t0) / 1000).toFixed(1);
     const filename = summary.filename || (outputMode === 'sng' ? 'song_pro_drums.sng' : 'song_pro_drums.zip');
@@ -1291,7 +1417,7 @@ async function runCommunityDrumsInject() {
       <div class="tile"><b>${Math.round(summary.bpm || 120)}</b><span>${esc(tr('cd_tile_bpm', { src: summary.tempoSource || 'chart' }))}</span></div>
       <div class="tile"><b>${summary.diffDrums ?? '-'}</b><span>${esc(tr('cd_tile_diff'))}</span></div>
       <div class="tile"><b>${summary.emhx ? 'E·M·H·X' : esc(tr('cd_only_x'))}</b><span>${esc((summary.injectedTargets || []).join(' + '))}</span></div>
-      <div class="tile"><b>${secs}s</b><span>${esc(summary.fromStems ? tr('t_from_stem') : tr('t_from_ai'))}</span></div>`;
+      <div class="tile"><b>${secs}s</b><span>${esc(summary.fromStems ? tr('t_from_stem') : (useWebGpu ? tr('t_from_webgpu') : tr('t_from_ai')))}</span></div>`;
     $('#cdResultHint').textContent = outputMode === 'zip_patch'
       ? tr('cd_hint_patch')
       : outputMode === 'sng' ? tr('cd_hint_sng') : tr('cd_hint_full');
@@ -1529,6 +1655,13 @@ $('#aiServerReset')?.addEventListener('click', async () => {
 $('#localRetestBtn')?.addEventListener('click', async () => {
   const ok = await initAiStatus();
   FX.toast(ok ? tr('t_toast_ok', { gpu: esc(ok.gpu) }) : tr('t_toast_no'));
+});
+$('#webgpuClearCacheBtn')?.addEventListener('click', async () => {
+  if (!window.CHB_WEBGPU) return;
+  await window.CHB_WEBGPU.clearCache();
+  webgpuInfo = await window.CHB_WEBGPU.probe().catch(() => webgpuInfo);
+  renderAiStatusUi(aiInfo);
+  FX.toast(tr('loc_cache_cleared'));
 });
 $('#localTestStep4')?.addEventListener('click', async () => {
   const msg = $('#localStep4Msg');

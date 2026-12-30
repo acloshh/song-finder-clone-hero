@@ -84,6 +84,8 @@
   .engine-pill.live .led { background: var(--ok); color: var(--ok); }
   .engine-pill.cloud { color: #bae6fd; border-color: rgba(56, 189, 248, .42); background: rgba(14, 165, 233, .10); }
   .engine-pill.cloud .led { background: var(--brand1); color: var(--brand1); }
+  .engine-pill.webgpu { color: #e9d5ff; border-color: rgba(167, 139, 250, .50); background: linear-gradient(135deg, rgba(139, 92, 246, .16), rgba(34, 211, 238, .12)); }
+  .engine-pill.webgpu .led { background: #a78bfa; color: #a78bfa; }
   .kofi-btn {
     display: inline-flex; align-items: center; gap: 6px; text-decoration: none;
     font: 700 12.5px var(--body); color: #1a1004; padding: 6px 12px; border-radius: 999px;
@@ -735,7 +737,7 @@
         <label class="chk"><input type="checkbox" id="cdEmhx" checked> <span data-i18n="cd_emhx">🥁 Incluir EMHX (F·M·D·X)</span></label>
         <label class="chk"><input type="checkbox" id="cdAddBass" checked> <span data-i18n="cd_add_bass">🎸 Agregar / completar Bajo IA (EMHX)</span></label>
         <label class="chk"><input type="checkbox" id="cdGuitarEmhx" checked> <span data-i18n="cd_guitar_emhx">🎸 Completar EMHX en Guitarra</span></label>
-        <label class="chk"><input type="checkbox" id="cdSaveStem"> <span data-i18n="cd_save_stem">🎚 Guardar drums.ogg separado</span></label>
+        <label class="chk" id="cdSaveStemWrap"><input type="checkbox" id="cdSaveStem"> <span data-i18n="cd_save_stem">🎚 Guardar drums.ogg separado</span></label>
       </div>
       <div class="row" style="margin-top:12px"><button class="primary" id="cdGo" disabled data-i18n="cd_go">⚡ Generar chart</button></div>
       <div class="ac-prog hidden" id="cdProg"><span id="cdProgText"></span><div class="qtrack"><i id="cdProgBar"></i></div></div>
@@ -766,7 +768,10 @@
 
       <div class="ai-banner warn" id="localStatusBox">
         <span id="localStatusText"></span>
-        <button type="button" class="chip" id="localRetestBtn" data-i18n="loc_retest">🔄 Probar</button>
+        <span class="row" style="gap:6px">
+          <button type="button" class="chip hidden" id="webgpuClearCacheBtn" data-i18n="loc_clear_cache">🗑️ Borrar caché WebGPU</button>
+          <button type="button" class="chip" id="localRetestBtn" data-i18n="loc_retest">🔄 Probar</button>
+        </span>
       </div>
 
       <div class="row">
@@ -910,6 +915,8 @@ print('V12 models ready!')"</pre>
 <script src="fx.js"></script>
 <script src="preview.js"></script>
 <script src="autochart.js"></script>
+<script src="webgpu-dsp.js"></script>
+<script src="webgpu-engine.js"></script>
 <script src="app.js"></script>
 <script src="https://storage.ko-fi.com/cdn/scripts/overlay-widget.js"></script>
 <script>

@@ -5,7 +5,7 @@
 [![Hugging Face Weights](https://img.shields.io/badge/🤗_AI_Weights-Hugging_Face-ffd21e?style=for-the-badge)](https://huggingface.co/datasets/santiagod912/chb-v12-checkpoints)
 [![Support on Ko-fi](https://img.shields.io/badge/☕_Support_acloshh-Ko--fi-ff5e5b?style=for-the-badge)](https://ko-fi.com/acloshh)
 
-> **Fork Notice:** This repository is a **fork of [`alejandrocastellanos/song-finder-clone-hero`](https://github.com/alejandrocastellanos/song-finder-clone-hero)** (*CH Buscador*). Starting from that Chorus Encore web finder, **[acloshh](https://github.com/acloshh)** expanded it into **CH AI Studio**, adding a full custom-trained neural charting engine (**Pro Drums + Guitar + Bass**), community chart Drums & Bass injection, recalibrated EMHX difficulties, 1-click browser downloads, automatic EN/ES localization, and both Cloud and Local GPU execution.
+> **Fork Notice:** This repository is a **fork of [`alejandrocastellanos/song-finder-clone-hero`](https://github.com/alejandrocastellanos/song-finder-clone-hero)** (*CH Buscador*). Starting from that Chorus Encore web finder, **[acloshh](https://github.com/acloshh)** expanded it into **CH AI Studio**, adding a full custom-trained neural charting engine (**Pro Drums + Guitar + Bass**), an **in-browser WebGPU ONNX engine** (runs directly on the visitor's own GPU with zero installs and zero daily limits), community chart Drums & Bass injection, recalibrated EMHX difficulties, 1-click browser downloads, automatic EN/ES localization, and Local GPU execution.
 
 **▶ Launch the Web App (no install required):** https://acloshh.github.io/song-finder-clone-hero/
 
@@ -13,7 +13,11 @@
 
 ## ✨ What's Included in CH AI Studio
 
-- 🥁 **Neural Pro Drums (2-Model Pipeline):**
+- ⚡ **In-Browser WebGPU Neural Engine (Zero Server, Unlimited):**
+  - Runs **`Beat This!`** (`39.8 MB` FP16), **`MelSplitDrumsV1`** (`8.0 MB` FP16, distilled directly from BS-RoFormer + DrumSep), **`Drums Conformer`** (`90.0 MB` FP16), **`Drum Onset Refiner`** (`5.9 MB` FP16, 2-pass), and **`Bass V1`** (`7.4 MB`) directly on the user's GPU via **ONNX Runtime Web (`WebGPU` with automatic `WASM` fallback)**.
+  - **One-time `151 MB` cached download** from public Hugging Face directly into browser Cache API; zero queues, zero daily quotas.
+  - **Frozen 60-Song Blind Test (raw full-mix audio, zero BS-RoFormer/DrumSep, ±50 ms):** **`75.42%` Total** (`82.55%` Micro / `68.30%` Macro / **`79.96%` on standard tracks** / **`77.02%` on fast & dense tracks**).
+- 🥁 **Full Local Pro Drums (2-Model Pipeline + BS-RoFormer/DrumSep):**
   - **Stage 1:** Custom 46M-parameter **Drums Conformer** with Rotary Positional Embeddings (RoPE), 7-channel DrumSep Log-Mel + 3-channel Tom CQT features, and per-class Temperature Calibration.
   - **Stage 2:** 2-pass song-relative **Drum Onset Refiner** (`SE-ResNet` + neighbor context) for 8-class Pro Drums detection (`Kick`, `Snare`, `Hi-Hat`, `Ride`, `Crash`, `Tom 1`, `Tom 2`, `Floor Tom`), Viterbi cymbal groove coherence, and dynamic tempo beat-grid alignment (**Beat This!**).
   - **Frozen 60-Song Blind Test (zero leakage, ±50 ms):** **`78.43%` Total** (`84.26%` Micro / `72.61%` Macro / **`83.04%` on standard tracks** / **`80.68%` on fast & dense tracks**), beating our previous 8-model ensemble on **8/8 drum classes** (`+4.32 pts` Toms overall, **`+11.09 pts` Toms** on fast/dense tracks) while running **4× leaner**.
@@ -34,10 +38,11 @@
 
 ## 🚀 Two Ways to Run the AI Engine
 
-### 1. Plug & Play in the Browser (No Install)
+### 1. Plug & Play in the Browser — WebGPU (No Install, Unlimited)
 Open **https://acloshh.github.io/song-finder-clone-hero/** directly:
+- **Neural Pro Drums + Neural Bass + Beat This! Tempo Map:** runs **100% locally on your own GPU via WebGPU** (with automatic WASM fallback), with **zero daily limits and zero queues**. Models (`~151 MB`) download once from Hugging Face and stay cached in your browser.
 - **Search, Packs, Highway Preview, EMHX generation & 1-click downloads:** 100% free & unlimited in your browser.
-- **Cloud AI Generation (Audio → Chart & Add Pro Drums / Bass):** backed by serverless cloud compute with fair daily community limits (`2 songs/day per user`, `35/day global`) so it stays free for everyone. Want to help fund more cloud GPU hours? Support the project on **[Ko-fi](https://ko-fi.com/acloshh)**!
+- Want to help fund future neural training (like bringing Neural Guitar Transformer to WebGPU next)? Support the project on **[Ko-fi](https://ko-fi.com/acloshh)**!
 
 ### 2. Local AI Engine (Unlimited, 100% Private, GPU Accelerated)
 Run the exact same neural models on your own PC (**NVIDIA CUDA**, **AMD ROCm Linux**, **Windows DirectML**, or **CPU**) with **zero limits** and **zero file size / duration caps**:
