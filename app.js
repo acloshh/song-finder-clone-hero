@@ -149,7 +149,7 @@ function renderOfflineAiState() {
     cdBanner.classList.remove('hidden');
   }
   $('#acAiOpts')?.classList.add('hidden');
-  if ($('#acModeBadge')) $('#acModeBadge').textContent = tr('ac_mode_browser');
+  if ($('#acModeBadge')) { $('#acModeBadge').textContent = tr('ac_mode_browser'); $('#acModeBadge').classList.remove('hidden'); }
   if ($('#addDrumsLabel')) $('#addDrumsLabel').textContent = tr('prefs_drums');
 }
 
@@ -157,19 +157,13 @@ function renderAiStatusUi(info) {
   if (!info || !info.ready) { renderOfflineAiState(); return; }
   const isCloud = !!(info.quota && info.quota.enabled);
   const q = info.quota || {};
-  const ver = info.version || 'V12';
-  const drmLabel = `Pro Drums ${info.drums_version || 'V11'}`;
-  const gtrLabel = info.guitar_version === 'V12' ? 'Guitar V12' : 'Guitar IA';
   const kofiHref = esc(info.kofi_url || KOFI_URL);
   const vars = {
-    ver: esc(ver),
     gpu: esc(info.gpu || 'GPU'),
-    drm: esc(drmLabel),
-    gtr: esc(gtrLabel),
     remU: q.remaining_user ?? 0,
     limU: q.limit_user ?? 2,
     remG: q.remaining_global ?? 0,
-    limG: q.limit_global ?? 45,
+    limG: q.limit_global ?? 35,
   };
 
   const pill = $('#enginePill');
@@ -178,7 +172,7 @@ function renderAiStatusUi(info) {
     pill.classList.add(isCloud ? 'cloud' : 'live');
     $('#enginePillText').textContent = isCloud
       ? tr('nav_engine_cloud', { rem: vars.remU, lim: vars.limU })
-      : tr('nav_engine_local', { ver });
+      : tr('nav_engine_local');
   }
 
   const lbox = $('#localStatusBox');
@@ -196,11 +190,11 @@ function renderAiStatusUi(info) {
   const cdBanner = $('#cdAiBanner');
   if (cdBanner) {
     cdBanner.className = isCloud ? 'ai-banner cloud' : 'ai-banner';
-    cdBanner.innerHTML = `<span>${isCloud ? tr('banner_cloud_cd', vars) : tr('banner_local_cd', vars)}</span><a href="${kofiHref}" target="_blank" rel="noopener">☕ Ko-fi</a>`;
+    cdBanner.innerHTML = `<span>${isCloud ? tr('banner_cloud_cd', vars) : tr('banner_local_cd', vars)}</span><span class="row" style="gap:8px">${isCloud ? `<button type="button" class="chip" data-go-local="1">${esc(tr('banner_unlimited_btn'))}</button>` : ''}<a href="${kofiHref}" target="_blank" rel="noopener">☕ Ko-fi</a></span>`;
     cdBanner.classList.remove('hidden');
   }
-  if ($('#cdBadge')) $('#cdBadge').textContent = drmLabel;
-  if ($('#acModeBadge')) $('#acModeBadge').textContent = ver;
+  if ($('#cdBadge')) $('#cdBadge').textContent = tr('cd_badge_pill');
+  if ($('#acModeBadge')) $('#acModeBadge').classList.add('hidden');
   $('#acAiOpts')?.classList.remove('hidden');
   if ($('#acStudioWrap')) $('#acStudioWrap').classList.toggle('hidden', !info.studio_mode_ready);
   const useAiWrap = $('#acUseAiWrap');
@@ -210,7 +204,7 @@ function renderAiStatusUi(info) {
       const checked = inp.checked;
       useAiWrap.textContent = '';
       inp.checked = checked;
-      useAiWrap.append(inp, ' ' + tr('ac_use_ai', { ver, drm: drmLabel, gtr: gtrLabel }));
+      useAiWrap.append(inp, ' ' + tr('ac_use_ai'));
     }
   }
   if ($('#addDrumsLabel')) $('#addDrumsLabel').textContent = tr('prefs_drums_ai');
@@ -1140,6 +1134,7 @@ async function setCommunityFiles(rawFiles) {
 
   let hasExistingDrums = false;
   let guitarDiffs = [];
+  let bassDiffs = [];
   const inspectFile = byName.get('notes.chart') || byName.get('notes.mid');
   if (inspectFile) {
     try {
@@ -1147,12 +1142,19 @@ async function setCommunityFiles(rawFiles) {
       const diffsMap = CHB.sngDifficulties({ meta: [], files: [{ name: inspectFile.name, data: rawBytes }] });
       if (diffsMap.drums && diffsMap.drums.length) hasExistingDrums = true;
       if (diffsMap.guitar && diffsMap.guitar.length) guitarDiffs = diffsMap.guitar;
+      if (diffsMap.bass && diffsMap.bass.length) bassDiffs = diffsMap.bass;
     } catch { }
   }
-  if (!hasExistingDrums && hasChart) {
+  if ((!hasExistingDrums || !bassDiffs.length) && hasChart) {
     try {
       const txt = await byName.get('notes.chart').text();
       if (/\[ExpertDrums\]/i.test(txt)) hasExistingDrums = true;
+      if (!bassDiffs.length && /\[ExpertDoubleBass\]/i.test(txt)) {
+        bassDiffs = ['X'];
+        if (/\[HardDoubleBass\]/i.test(txt)) bassDiffs.push('H');
+        if (/\[MediumDoubleBass\]/i.test(txt)) bassDiffs.push('M');
+        if (/\[EasyDoubleBass\]/i.test(txt)) bassDiffs.push('E');
+      }
     } catch { }
   }
 
@@ -1182,6 +1184,16 @@ async function setCommunityFiles(rawFiles) {
     } else if ($('#cdGuitarEmhx')?.checked) {
       if (missG.length === 3) badges.push(`<span class="ic add">${esc(tr('cd_badge_gtr_x_only'))}</span>`);
       else badges.push(`<span class="ic add">${esc(tr('cd_badge_gtr_missing', { missing: missG.map(k => tr('lv_' + k + '_short')).join('·') }))}</span>`);
+    }
+  }
+  if ($('#cdAddBass')?.checked) {
+    if (!bassDiffs.includes('X')) {
+      badges.push(`<span class="ic add">${esc(tr('cd_badge_bass_none'))}</span>`);
+    } else {
+      const missB = ['E', 'M', 'H'].filter(k => !bassDiffs.includes(k));
+      if (!missB.length) badges.push(`<span class="ic si">${esc(tr('cd_badge_bass_full'))}</span>`);
+      else if (missB.length === 3) badges.push(`<span class="ic add">${esc(tr('cd_badge_bass_x_only'))}</span>`);
+      else badges.push(`<span class="ic add">${esc(tr('cd_badge_bass_missing', { missing: missB.map(k => tr('lv_' + k + '_short')).join('·') }))}</span>`);
     }
   }
 
@@ -1230,6 +1242,7 @@ async function runCommunityDrumsInject() {
     fd.append('sensitivity', $('#cdSens').value || '2');
     fd.append('include_emhx', $('#cdEmhx').checked ? 'true' : 'false');
     fd.append('guitar_emhx', (!$('#cdGuitarEmhx') || $('#cdGuitarEmhx').checked) ? 'true' : 'false');
+    fd.append('add_bass', (!$('#cdAddBass') || $('#cdAddBass').checked) ? 'true' : 'false');
     fd.append('save_drums_stem', $('#cdSaveStem').checked ? 'true' : 'false');
     const outputMode = $('#cdOutputMode').value || 'zip_full';
     fd.append('output_mode', outputMode);
@@ -1256,8 +1269,17 @@ async function runCommunityDrumsInject() {
     const gtrTile = gtrAdded.length
       ? `<div class="tile"><b>+${gtrAdded.map(d => esc(gtrDiffLetter[d] || d)).join('·')}</b><span>${esc(tr('cd_tile_gtr_emhx', { counts: gtrAdded.map(d => `${gtrDiffLetter[d] || d}:${gtrCounts[d] ?? 0}`).join(' · ') }))}</span></div>`
       : '';
+    const bassAdded = !!summary.bassAdded;
+    const bassEmhxAdded = Array.isArray(summary.bassEmhxAdded) ? summary.bassEmhxAdded : [];
+    const bassEmhxCounts = summary.bassEmhxCounts || {};
+    const bassTile = bassAdded
+      ? `<div class="tile"><b>${summary.bassNotes || 0}</b><span>${esc(tr('cd_tile_bass_ai'))}</span></div>`
+      : (bassEmhxAdded.length
+        ? `<div class="tile"><b>+${bassEmhxAdded.map(d => esc(gtrDiffLetter[d] || d)).join('·')}</b><span>${esc(tr('cd_tile_bass_emhx', { counts: bassEmhxAdded.map(d => `${gtrDiffLetter[d] || d}:${bassEmhxCounts[d] ?? 0}`).join(' · ') }))}</span></div>`
+        : '');
     $('#cdTiles').innerHTML = `
       <div class="tile"><b>${summary.drumHits || 0}</b><span>${esc(tr('cd_tile_hits', { cym: summary.cymbals || 0, toms: summary.toms || 0 }))}</span></div>
+      ${bassTile}
       ${gtrTile}
       <div class="tile"><b>${Math.round(summary.bpm || 120)}</b><span>${esc(tr('cd_tile_bpm', { src: summary.tempoSource || 'chart' }))}</span></div>
       <div class="tile"><b>${summary.diffDrums ?? '-'}</b><span>${esc(tr('cd_tile_diff'))}</span></div>
@@ -1464,6 +1486,8 @@ $('#heroGoDrums')?.addEventListener('click', () => { tab('drums-add'); $('#view-
 $('#heroGoLocal')?.addEventListener('click', () => { tab('local'); $('#view-local')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
 $('#footLocalLink')?.addEventListener('click', e => { e.preventDefault(); tab('local'); $('#view-local')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
 document.addEventListener('click', e => {
+  const goAudio = e.target.closest('[data-go-audio]');
+  if (goAudio) { tab('audio'); $('#view-audio')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
   const goLoc = e.target.closest('[data-go-local]');
   if (goLoc) { tab('local'); $('#view-local')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
   const cp = e.target.closest('[data-copy]');
@@ -1529,6 +1553,10 @@ $('#cdDrop').addEventListener('drop', async e => {
 });
 $('#cdGo').onclick = runCommunityDrumsInject;
 $('#cdGuitarEmhx')?.addEventListener('change', () => { if (cdFiles.length) setCommunityFiles(cdFiles); });
+$('#cdAddBass')?.addEventListener('change', () => { if (cdFiles.length) setCommunityFiles(cdFiles); });
+$('#cmpCloudBox')?.addEventListener('keydown', e => {
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); tab('audio'); $('#view-audio')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+});
 $('#cdDl').onclick = downloadCommunityResult;
 $('#cdPreview').onclick = previewCommunityResult;
 $('#tab-top').onclick = () => { tab('top'); loadTop(); };

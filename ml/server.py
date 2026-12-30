@@ -1192,6 +1192,7 @@ async def api_inject_drums(
     sensitivity: int = Form(2),
     include_emhx: bool = Form(True),
     guitar_emhx: bool = Form(True),
+    add_bass: bool = Form(True),
     save_drums_stem: bool = Form(False),
     output_mode: str = Form("zip_full"),
     folder_label: str = Form(""),
@@ -1267,21 +1268,25 @@ async def api_inject_drums(
             sess, meta, demucs_model = _ensure_models()
             from community_drums_injector import inject_pro_drums_into_song_dir
 
-            def _separate_drums(mix_stereo: np.ndarray) -> np.ndarray:
+            def _separate_stems(mix_stereo: np.ndarray) -> dict[str, np.ndarray]:
                 nonlocal demucs_model
-                drums_st = None
+                stems_res: dict[str, np.ndarray] | None = None
                 if _MODELS.get("studio_mode_ready") and supports_complex_gpu():
                     try:
                         from pro_separator import separate_roformer_6s, unload_separator_models
 
                         with _LOCK:
-                            stems = separate_roformer_6s(mix_stereo, sr=SAMPLE_RATE, single_stem="drums")
+                            stems = separate_roformer_6s(
+                                mix_stereo,
+                                sr=SAMPLE_RATE,
+                                single_stem=None if add_bass else "drums",
+                            )
                             unload_separator_models("roformer")
                         if stems and "drums" in stems:
-                            drums_st = stems["drums"]
+                            stems_res = stems
                     except Exception as exc:
                         log.warning("BS-Roformer-SW fallback in inject-drums: %s", exc)
-                if drums_st is None:
+                if stems_res is None:
                     with _LOCK:
                         if demucs_model is None:
                             from demucs.pretrained import get_model
@@ -1289,13 +1294,15 @@ async def api_inject_drums(
                             demucs_model = get_model("htdemucs_6s")
                             demucs_model.eval()
                             _MODELS["demucs"] = demucs_model
-                        stems = separate_with_htdemucs(
+                        stems_res = separate_with_htdemucs(
                             mix_stereo,
                             demucs_model,
                             device=_MODELS.get("torch_device") or get_torch_device_str(),
                         )
-                    drums_st = stems["drums"]
-                return drums_st
+                return stems_res
+
+            def _separate_drums(mix_stereo: np.ndarray) -> np.ndarray:
+                return _separate_stems(mix_stereo)["drums"]
 
             models_ctx = {
                 "sess": sess,
@@ -1311,6 +1318,7 @@ async def api_inject_drums(
                 "tom_cqt_sess": _MODELS["tom_cqt_sess"],
                 "drum_refiner_v10_sess": _MODELS["drum_refiner_v10_sess"],
                 "drum_refiner_v11_sess": _MODELS["drum_refiner_v11_sess"],
+                "bass_v1_sess": _MODELS["bass_v1_sess"],
                 "drumsep_ready": bool(_MODELS["drumsep_ready"]),
                 "strum_drums_ready": bool(_MODELS["strum_drums_ready"]),
                 "drums_conformer_v11_ready": bool(_MODELS["drums_conformer_v11_ready"]),
@@ -1322,9 +1330,11 @@ async def api_inject_drums(
                 tmp_dir,
                 models_ctx=models_ctx,
                 separate_drums_fn=_separate_drums,
+                separate_stems_fn=_separate_stems,
                 sensitivity=sensitivity,
                 include_emhx=include_emhx,
                 guitar_emhx=guitar_emhx,
+                add_bass=add_bass,
                 save_drums_stem=save_drums_stem,
                 output_mode=output_mode,
                 folder_label=folder_label or None,

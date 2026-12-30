@@ -4,10 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CH AI Studio · by acloshh</title>
-<meta name="description" content="AI-powered Clone Hero charts (Pro Drums V12, Guitar Transformer V12, Bass AI, EMHX) & Chorus Encore chart finder. By acloshh.">
+<meta name="description" content="AI-powered Clone Hero charts (Pro Drums, Guitar, Bass, EMHX) & Chorus Encore chart finder. By acloshh.">
 <meta name="theme-color" content="#070910">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icons/icon-192.png">
+<link rel="icon" type="image/svg+xml" href="icons/favicon.svg">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -339,7 +340,10 @@
   .quota-alert p { margin: 0 0 10px; font-size: 13.5px; color: #e2e8f0; }
 
   .compare-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 12px 0 0; }
-  .mode-box { padding: 14px 16px; border-radius: 11px; background: #0a0f1f; border: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+  .mode-box { padding: 14px 16px; border-radius: 11px; background: #0a0f1f; border: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; transition: border-color .18s ease, transform .15s ease, box-shadow .18s ease; }
+  .mode-box.clickable { cursor: pointer; }
+  .mode-box.clickable:hover, .mode-box.clickable:focus-visible { border-color: rgba(34, 211, 238, .65); transform: translateY(-2px); box-shadow: 0 10px 26px rgba(34, 211, 238, .12); outline: none; }
+  .mode-box .mode-cta { margin-top: auto; padding-top: 6px; font-size: 13px; font-weight: 600; color: var(--brand1); display: inline-flex; align-items: center; gap: 5px; }
   .mode-box.hl { border-color: rgba(34, 211, 238, .45); background: linear-gradient(160deg, rgba(34, 211, 238, .08), rgba(15, 20, 34, .95)); }
   .mode-box h3 { margin: 0; font-size: 15.5px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .mode-box ul { margin: 2px 0 0; padding-left: 17px; color: var(--muted); font-size: 13px; display: grid; gap: 4px; }
@@ -498,7 +502,7 @@
 
 <header class="stage">
   <h1 class="logo">CH AI Studio</h1>
-  <p class="tagline" data-i18n-html="hero_sub">Charts de Clone Hero con <b>IA V12</b> (Pro Drums + Guitarra + Bajo) · creado por <b>acloshh</b></p>
+  <p class="tagline" data-i18n-html="hero_sub">Charts de Clone Hero con <b>IA</b> (Pro Drums + Guitarra + Bajo) · creado por <b>acloshh</b></p>
   <div class="highway" aria-hidden="true">
     <div class="road">
       <i class="note" style="--lane:0;--c:var(--gE);--d:0s"></i>
@@ -517,7 +521,7 @@
   <div class="tabs" role="tablist">
     <button id="tab-search" class="on" data-i18n="tab_search">🔍 Buscar</button>
     <button id="tab-audio" data-i18n="tab_audio">🧪 Audio a Chart</button>
-    <button id="tab-drums-add" data-i18n="tab_drums">🥁 Pro Drums CH</button>
+    <button id="tab-drums-add" data-i18n="tab_drums">🥁 Pro Drums &amp; Bajo</button>
     <button id="tab-packs" data-i18n="tab_packs">📦 Packs</button>
     <button id="tab-top" data-i18n="tab_top">🔥 Top</button>
     <button id="tab-lib" data-i18n="tab_lib">📁 Biblioteca</button>
@@ -641,7 +645,7 @@
 
   <section id="view-audio" class="hidden">
     <div class="card">
-      <h2><span data-i18n="ac_title">🧪 Audio a Chart IA</span> <span class="beta" id="acModeBadge">V12</span></h2>
+      <h2><span data-i18n="ac_title">🧪 Audio a Chart IA</span> <span class="beta hidden" id="acModeBadge">IA</span></h2>
       <div class="ai-banner hidden" id="aiBanner"></div>
       <p class="sub" id="acDesc" style="margin:0 0 12px" data-i18n-html="ac_desc">Subí un MP3/OGG/WAV/FLAC y generá Guitarra, Pro Drums, Bajo y los 4 niveles <b>EMHX</b> listos para Clone Hero.</p>
       <label class="drop" id="drop">
@@ -657,7 +661,7 @@
         <label class="chk"><input type="checkbox" id="acBass" checked> <span data-i18n="ac_bass">🎸 Bajo</span></label>
       </div>
       <div class="row hidden" id="acAiOpts" style="margin-top:10px">
-        <label class="chk" id="acUseAiWrap"><input type="checkbox" id="acUseAi" checked> <span>🧠 Motor IA V12</span></label>
+        <label class="chk" id="acUseAiWrap"><input type="checkbox" id="acUseAi" checked> <span>🧠 Motor IA (Pro Drums + Guitarra + Bajo)</span></label>
         <label class="chk" id="acStemsWrap"><input type="checkbox" id="acStems" checked> <span data-i18n="ac_stems">🎚 Pistas separadas (.ogg)</span></label>
         <label class="chk hidden" id="acStudioWrap"><input type="checkbox" id="acStudio"> <span data-i18n="ac_studio">🎛 Modo Estudio</span></label>
         <input type="number" id="acBpm" data-i18n-ph="ac_bpm" placeholder="BPM auto (opcional)" min="40" max="300" step="0.1" style="width:165px;padding:7px 10px">
@@ -696,9 +700,9 @@
 
   <section id="view-drums-add" class="hidden">
     <div class="card">
-      <h2><span data-i18n="cd_title">🥁 Agregar Pro Drums a canción CH</span> <span class="beta" id="cdBadge">Pro Drums</span></h2>
+      <h2><span data-i18n="cd_title">🥁 Agregar Pro Drums y Bajo a canción CH</span> <span class="beta" id="cdBadge" data-i18n="cd_badge_pill">Pro Drums + Bajo</span></h2>
       <div class="ai-banner hidden" id="cdAiBanner"></div>
-      <p class="sub" style="margin:0 0 12px" data-i18n-html="cd_desc">Cargá la carpeta de una canción comunitaria (<code>song.ogg</code>, <code>song.ini</code>, <code>notes.chart/.mid</code>) para inyectar Pro Drums alineados al tempo original.</p>
+      <p class="sub" style="margin:0 0 12px" data-i18n-html="cd_desc">Cargá la carpeta de una canción comunitaria (<code>song.ogg</code>, <code>song.ini</code>, <code>notes.chart/.mid</code>) para inyectar <b>Pro Drums</b>, <b>Bajo IA</b> y niveles <b>EMHX</b> alineados al tempo original.</p>
       <div class="drop" id="cdDrop">
         <span class="drop-icon">🥁</span>
         <span id="cdDropText" data-i18n="cd_drop">Arrastrá la carpeta de la canción o sus archivos</span>
@@ -729,10 +733,11 @@
           <option value="3" data-i18n="cd_sens_3">Sensibilidad: Sensible</option>
         </select>
         <label class="chk"><input type="checkbox" id="cdEmhx" checked> <span data-i18n="cd_emhx">🥁 Incluir EMHX (F·M·D·X)</span></label>
+        <label class="chk"><input type="checkbox" id="cdAddBass" checked> <span data-i18n="cd_add_bass">🎸 Agregar / completar Bajo IA (EMHX)</span></label>
         <label class="chk"><input type="checkbox" id="cdGuitarEmhx" checked> <span data-i18n="cd_guitar_emhx">🎸 Completar EMHX en Guitarra</span></label>
         <label class="chk"><input type="checkbox" id="cdSaveStem"> <span data-i18n="cd_save_stem">🎚 Guardar drums.ogg separado</span></label>
       </div>
-      <div class="row" style="margin-top:12px"><button class="primary" id="cdGo" disabled data-i18n="cd_go">🥁 Generar Pro Drums</button></div>
+      <div class="row" style="margin-top:12px"><button class="primary" id="cdGo" disabled data-i18n="cd_go">🥁 Generar Pro Drums y Bajo</button></div>
       <div class="ac-prog hidden" id="cdProg"><span id="cdProgText"></span><div class="qtrack"><i id="cdProgBar"></i></div></div>
       <div class="quota-alert hidden" id="cdQuotaAlert">
         <h4 data-i18n="quota_title">🎟️ Cupo gratuito diario alcanzado</h4>
@@ -771,12 +776,13 @@
       </div>
 
       <div class="compare-grid">
-        <div class="mode-box">
+        <div class="mode-box clickable" id="cmpCloudBox" role="button" tabindex="0" data-go-audio="1">
           <h3><span data-i18n="loc_cmp_cloud_t">☁️ Web Plug &amp; Play</span> <span class="ic add" data-i18n="loc_cmp_cloud_b">Gratis · Con tope</span></h3>
           <ul>
             <li data-i18n-html="loc_cmp_cloud_1"><b>Cero instalaciones:</b> todo desde el navegador.</li>
-            <li data-i18n-html="loc_cmp_cloud_2"><b>2 canciones/día</b> por usuario (45/día comunidad).</li>
+            <li data-i18n-html="loc_cmp_cloud_2"><b>2 canciones/día</b> por usuario (35/día comunidad).</li>
           </ul>
+          <span class="mode-cta" data-i18n="loc_cmp_cloud_go">⚡ Ir a crear canciones en la nube →</span>
         </div>
         <div class="mode-box hl">
           <h3><span data-i18n="loc_cmp_local_t">💻 Motor Local (Tu PC)</span> <span class="ic si" data-i18n="loc_cmp_local_b">Ilimitado · Open Source</span></h3>
@@ -816,7 +822,7 @@ ml\.venv\Scripts\Activate.ps1</pre>
         <div class="step-card">
           <div class="step-head">
             <span class="step-num">2</span>
-            <strong data-i18n="loc_s2">Instalar PyTorch y dependencias V12</strong>
+            <strong data-i18n="loc_s2">Instalar PyTorch y dependencias</strong>
             <button type="button" class="copy-btn" data-copy="cmdStep2" data-i18n="loc_copy">📋 Copiar</button>
           </div>
           <p class="sub" style="margin:0" id="step2Note"></p>
@@ -830,7 +836,7 @@ pip install onnxruntime fastapi "uvicorn[standard]" python-multipart "huggingfac
         <div class="step-card">
           <div class="step-head">
             <span class="step-num">3</span>
-            <strong data-i18n="loc_s3">Descargar pesos V12 desde Hugging Face (~2.5 GB)</strong>
+            <strong data-i18n="loc_s3">Descargar pesos desde Hugging Face (~2.5 GB)</strong>
             <button type="button" class="copy-btn" data-copy="cmdStep3" data-i18n="loc_copy">📋 Copiar</button>
           </div>
           <div class="code-wrap">
@@ -885,7 +891,7 @@ print('V12 models ready!')"</pre>
 
 <footer>
   <div class="foot-links">
-    <span data-i18n-html="foot_credit">⚡ <b>CH AI Studio</b> · Motor IA V12 &amp; diseño por <b style="color:#c4b5fd">acloshh</b></span>
+    <span data-i18n-html="foot_credit">⚡ <b>CH AI Studio</b> · Motor IA &amp; diseño por <b style="color:#c4b5fd">acloshh</b></span>
     <span>·</span>
     <a href="https://ko-fi.com/acloshh" target="_blank" rel="noopener" data-i18n="foot_kofi">☕ Ko-fi</a>
     <span>·</span>
@@ -893,7 +899,7 @@ print('V12 models ready!')"</pre>
     <span>·</span>
     <a href="https://www.enchor.us" target="_blank" rel="noopener">Chorus Encore</a>
   </div>
-  <div data-i18n="foot_sub">Charts comunitarios vía Chorus Encore · Motor IA V12 por acloshh · Open Source MIT</div>
+  <div data-i18n="foot_sub">Charts comunitarios vía Chorus Encore · Motor IA por acloshh · Open Source MIT</div>
 </footer>
 
 <script src="i18n.js"></script>
