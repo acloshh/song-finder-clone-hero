@@ -1,103 +1,112 @@
-# 🎸 CH Buscador
+# ⚡ CH AI Studio (V12) · by acloshh
 
-![CH Buscador: busca cualquier canción para Clone Hero, si no trae tu nivel, te lo creamos](cover_readme.png)
+[![Live Web App](https://img.shields.io/badge/▶_Open_CH_AI_Studio-Live_Web_App-06b6d4?style=for-the-badge)](https://acloshh.github.io/song-finder-clone-hero/)
+[![Hugging Face V12 Weights](https://img.shields.io/badge/🤗_V12_Weights-Hugging_Face-ffd21e?style=for-the-badge)](https://huggingface.co/datasets/santiagod912/chb-v12-checkpoints)
+[![Support on Ko-fi](https://img.shields.io/badge/☕_Support_acloshh-Ko--fi-ff5e5b?style=for-the-badge)](https://ko-fi.com/acloshh)
 
-**▶ Úsala aquí: https://alejandrocastellanos.github.io/song-finder-clone-hero/**
+**▶ Launch the Web App (no install required):** https://acloshh.github.io/song-finder-clone-hero/
 
-Busca canciones para **Clone Hero** y, si no traen la dificultad que necesitas, **te la genera automáticamente**.
+**CH AI Studio** is a full-stack **Clone Hero** studio and neural auto-charting platform built and trained by **[acloshh](https://github.com/acloshh)**. Generate complete **Pro Drums + Guitar + Bass (EMHX)** charts straight from any MP3/WAV/OGG/FLAC, inject AI **Pro Drums** & missing **EMHX Guitar difficulties** into community Clone Hero songs, or browse and 1-click download charts from Chorus Encore with automatic Easy / Medium / Hard generation.
 
-Muchas canciones hechas por la comunidad solo traen el nivel **Expert**. CH Buscador crea **Fácil, Medio y Difícil** a partir del Expert, para que cualquiera pueda tocarlas.
+> 🌐 **Auto-language (EN / ES):** opens automatically in Spanish or English based on your browser language, with a 1-click toggle in the top bar.
 
-## Tres formas de usarlo
+---
 
-### 1. App web (la más fácil, no necesita instalar nada)
+## ✨ What's New in V12 (by acloshh)
 
-1. Abre `index.html` en **Chrome** o **Edge** (o la página publicada, ver abajo).
-2. Pulsa **Elegir carpeta Songs** y selecciona tu carpeta de canciones de Clone Hero.
-3. Marca las dificultades que necesitas (Fácil, Medio, Difícil).
-4. Busca por **canción o artista** o por **género** y elige cuántos resultados quieres.
-5. Pulsa **Descargar** en cada canción, o marca varias y pulsa **Descargar seleccionadas**.
-6. En Clone Hero: **Settings → General → Scan Songs**.
+- 🥁 **Pro Drums V12 (`v12_clean` — 2-Model Neural Pipeline):**
+  - **Stage 1:** Custom 46M-parameter **Drums Conformer V12** with Rotary Positional Embeddings (RoPE), 7-channel DrumSep Log-Mel + 3-channel Tom CQT features, and per-class Temperature Calibration.
+  - **Stage 2:** 2-pass song-relative **Drum Onset Refiner** (`SE-ResNet` + neighbor context) for crisp 8-class Pro Drums detection (`Kick`, `Snare`, `Hi-Hat`, `Ride`, `Crash`, `Tom 1`, `Tom 2`, `Floor Tom`) with Viterbi cymbal groove coherence and dynamic tempo beat-grid alignment (**Beat This!**).
+  - **Frozen 60-Song Blind Test (zero leakage, ±50 ms):** **`78.43%` Total** (`84.26%` Micro / `72.61%` Macro / **`83.04%` on standard tracks** / **`80.68%` on fast & dense tracks**), beating our previous 8-model V11 ensemble on **8/8 drum classes** (`+4.32 pts` Toms overall, **`+11.09 pts` Toms** on fast/dense songs) while running **4× leaner**.
+- 🎸 **Guitar Transformer V12 (`v12_gen`):**
+  - Autoregressive Transformer trained on thousands of official Rock Band / Guitar Hero charts with **Best-of-8 + Neural Verifier V12**, riff-lock repetition coherence, sustains, chords, and Star Power / Solo phrase generation.
+- 🎸 **Bass V1 Neural (`bass_v1.onnx`):**
+  - Dedicated neural Bass transcriber automatically included alongside Guitar and Pro Drums.
+- 🎯 **Recalibrated EMHX Downcharter (Real Hard vs. Expert Gap):**
+  - Hierarchical `Expert → Hard → Medium → Easy` reduction tuned so **Hard sits naturally at ~70–79% of Expert** (no more 15-note difference between Hard and Expert), preserving original Expert notes, Star Power, and Solos.
+- 🥁 **Add Pro Drums + EMHX Guitar to Community Songs:**
+  - Drag & drop any community Clone Hero folder (`song.ogg`, `song.ini`, `notes.chart` / `notes.mid`) or `.sng` to inject beat-synced **Pro Drums V12 (EMHX)** and optionally fill in **Easy / Medium / Hard Guitar** on Expert-only charts—without touching the original Expert guitar track.
+- ⬇️ **1-Click Direct Browser Downloads:**
+  - Works out of the box in **Chrome, Edge, Firefox, and Safari** without mandatory folder prompts; Chrome/Edge users can still optionally link their `Songs` folder for direct saving.
+- 🔍 **Chorus Encore Search, Playable Highway Preview, Packs & Library Tools:**
+  - Search by song/artist/genre, preview any chart (including generated EMHX levels) on a playable Clone Hero highway, download curated Packs, auto-fetch synced lyrics via [LRCLIB](https://lrclib.net), and add custom song backgrounds/videos.
 
-Cada nivel se muestra como una gema de color (🟢 Fácil, 🟡 Medio, 🔴 Difícil, 🟠 Experto):
+---
 
-| Gema | Significado |
-|---|---|
-| Rellena y brillante | El nivel viene en el chart original |
-| Borde punteado | Se crea automáticamente al descargar |
-| Apagada | No se crea |
+## 🚀 Two Ways to Run the AI Engine
 
-Las llamas 🔥 (de 0 a 6) indican qué tan intensa es la canción.
+### 1. Plug & Play in the Browser (No Install)
+Open **https://acloshh.github.io/song-finder-clone-hero/** directly:
+- **Search, Packs, Highway Preview, EMHX generation & 1-click downloads:** 100% free & unlimited in your browser.
+- **Cloud AI Generation (Audio → Chart & Add Pro Drums):** powered by serverless cloud compute with fair daily community quotas (`2 songs/day per user`, `35/day global`) so it stays free for everyone. If you find it useful and want to help fund more GPU capacity, consider supporting the project on **[Ko-fi](https://ko-fi.com/acloshh)**!
 
-**Más cosas que puedes hacer:**
-
-- **▶ Ver**: vista previa jugable. Una autopista de notas como la de Clone Hero toca la canción con su audio, y puedes cambiar de instrumento y de nivel (los niveles creados dicen *creado*). Así compruebas cómo quedan antes de descargar.
-- **Packs**: listas armadas (Rock en Español, Rock Latino, Clásicos de Guitar Hero y Rock Band, Imprescindibles, Rancheras y Regional) que se descargan con un clic.
-- **Compartir**: cada búsqueda y cada pack tiene su enlace (por ejemplo `?pack=rock-latino` o `?q=Metallica`).
-- **Mi biblioteca**: *Ver estadísticas* revisa tu carpeta sin cambiar nada (cuántas canciones tienen todos los niveles, artistas, géneros). *Revisar y arreglar* les crea los niveles que falten y guarda una copia `.sng.original` de cada canción que modifica.
-- **Ajustar niveles creados**: en la vista previa hay perillas de densidad (menos/más notas), acordes sí/no y naranja en Medio. Se aplican a todas tus descargas. Los niveles originales nunca se tocan.
-- **✏️ Editar en Moonscraper**: baja la canción como carpeta `.zip` (song.ini + chart + audio) para corregirla nota por nota en Moonscraper Chart Editor.
-- **🧪 Crear desde audio** (experimental): sube un MP3/OGG/WAV de una canción que nadie ha chartiado y la app arma un chart jugable con los 4 niveles. Detecta bien el pulso, pero las notas siguen el ritmo de toda la canción (no solo la guitarra): en pruebas contra charts hechos a mano, encuentra la gran mayoría de las notas reales pero también agrega otras. Todo se procesa en tu PC.
-- **Sonido**: botón arriba a la derecha para activar rasgueos de guitarra al buscar y al terminar descargas.
-- **🎤 Letra**: si la canción no la trae, se busca en [LRCLIB](https://lrclib.net) y se agrega con tiempos, solo en tu copia. LRCLIB sincroniza por línea, así que los tiempos de cada palabra son aproximados. Si no hay una versión con la misma duración, no se agrega, para no quedar desfasada.
-- **🥁 Batería**: si la canción no trae batería, se crea desde el audio con sus 4 niveles. Sale mejor si la canción trae su pista de batería separada. Es un borrador automático: el bombo suele salir bien; el redoblante y los platillos, menos.
-- **🖼 Fondo**: elige una imagen (JPG, PNG) o un video (MP4, WEBM, AVI, OGV, MPEG) y queda dentro de cada canción que guardes. Para verlo, activa los fondos de canción en las opciones de Clone Hero.
-- **Packs por género y por artista**: Metal, Punk, Grunge, Pop, Metallica, Queen, Soda Stereo y muchos más.
-- **Instalarla**: publicada en internet (HTTPS), Chrome y Edge ofrecen instalarla como app con su propio ícono.
-
-> **Firefox y Safari** no tienen la función de elegir carpeta: una canción baja a Descargas, varias bajan en archivos `.zip`, y las pasas a tu carpeta Songs. **Mi biblioteca** también funciona: lee tu carpeta y te devuelve las canciones arregladas en `.zip`. **Brave** la trae apagada: se activa en `brave://flags/#file-system-access-api`.
-
-### 2. Con tu agente (Claude Code)
-
-Abre esta carpeta en Claude Code y pide algo como:
-
-> quiero canciones de Soda Stereo
-
-El agente te pregunta paso a paso: qué buscar (artista, género o canción), qué niveles necesitas, cuántos resultados, cuáles descargar y en qué carpeta. Necesita **Node.js 18 o superior**.
-
-### 3. Línea de comandos
+### 2. Local AI Engine (Unlimited, 100% Private, GPU Accelerated)
+Run the exact same V12 models on your own PC (**NVIDIA CUDA**, **AMD ROCm Linux**, **Windows DirectML**, or **CPU**) with **zero limits** and **zero file size / duration caps**:
 
 ```bash
-node cli/chb.js buscar --artista "Soda Stereo" --niveles facil,medio,dificil --cantidad 20
+# 1. Clone the repository
+git clone https://github.com/acloshh/song-finder-clone-hero.git
+cd song-finder-clone-hero
+
+# 2. Create a Python 3.10–3.11 virtual environment and install dependencies
+python -m venv ml/.venv
+# Linux/macOS: source ml/.venv/bin/activate
+# Windows:     ml\.venv\Scripts\activate
+pip install torch torchaudio fastapi uvicorn python-multipart librosa soundfile mido scipy soxr einops rotary-embedding-torch demucs pyloudnorm onnxruntime huggingface_hub audio-separator
+pip install https://github.com/CPJKU/beat_this/archive/main.zip
+
+# 3. Download the public V12 model weights from Hugging Face (no token required)
+python -c "
+import shutil; from pathlib import Path; from huggingface_hub import hf_hub_download
+dst = Path('ml/checkpoints'); dst.mkdir(parents=True, exist_ok=True)
+files = [
+  ('guitar_v12/guitar_transformer_v12_best.pt', 'guitar_transformer_v12_best.pt'),
+  ('drums_v12/drums_conformer_v12_best.pt', 'drums_conformer_v12_best.pt'),
+  ('drums_v12/drums_conformer_v12_calibration.json', 'drums_conformer_v12_calibration.json'),
+  ('drums_v12/drum_onset_refiner_v11.onnx', 'drum_onset_refiner_v11.onnx'),
+  ('drums_v12/drum_onset_refiner_v11_meta.json', 'drum_onset_refiner_v11_meta.json'),
+  ('bass_v1/bass_v1.onnx', 'bass_v1.onnx'),
+  ('bass_v1/bass_v1_meta.json', 'bass_v1_meta.json'),
+]
+for remote, local in files:
+    shutil.copy2(hf_hub_download('santiagod912/chb-v12-checkpoints', remote, repo_type='dataset'), dst / local)
+print('V12 weights ready!')
+"
+
+# 4. Start the local server and open http://127.0.0.1:8080
+python ml/server.py
 ```
 
-```bash
-node cli/chb.js descargar --numeros 1,3,5-8 --carpeta "C:\Users\TU_USUARIO\Documents\Clone Hero\Songs"
-```
+*(Full interactive instructions are also built into the **Local Engine** tab inside the web app.)*
 
-```bash
-node cli/chb.js arreglar --carpeta "C:\Users\TU_USUARIO\Documents\Clone Hero\Songs"
-```
+---
 
-También hay `--genero`, `--texto`, `--solo-originales`, `--todas`, `--solo-guitarra` y `--json`.
+## 🛠️ CLI & Self-Hosting
 
-## Publicarla para que otros la usen
+- **CLI tool (Node.js 18+):**
+  ```bash
+  node cli/chb.js buscar --artista "Soda Stereo" --niveles facil,medio,dificil --cantidad 20
+  node cli/chb.js descargar --numeros 1,3,5-8 --carpeta "/path/to/Clone Hero/Songs"
+  node cli/chb.js arreglar --carpeta "/path/to/Clone Hero/Songs"
+  ```
+- **Serverless GPU deploy (Modal.com):** ready-to-deploy configuration included in [`ml/modal_app.py`](ml/modal_app.py) and [`ml/cloud/deploy_modal.sh`](ml/cloud/deploy_modal.sh) with persistent daily quotas, anti-spoofing IP checks, upload/duration caps, and Origin/CORS allowlisting.
 
-Como es una página estática, puedes publicarla gratis con **GitHub Pages**:
+---
 
-1. Sube esta carpeta a un repositorio de GitHub.
-2. En el repositorio ve a **Settings → Pages**, elige la rama `main` y la carpeta `/ (root)`.
-3. En un minuto tendrás un enlace tipo `https://alejandrocastellanos.github.io/song-finder-clone-hero/` para compartir.
+## ☕ Support the Project
 
-## Cómo se generan las dificultades
+Training V12 neural models, curating datasets, and keeping cloud GPU inference online takes real compute time and resources. If **CH AI Studio** saves you hours or lets you play songs that didn't exist in Clone Hero before, you can buy me a coffee here:
 
-| Nivel | Qué hace con el Expert |
-|---|---|
-| **Difícil** | Quita notas más rápidas que una semicorchea y deja acordes de máximo 2 notas |
-| **Medio** | Máximo una nota por corchea, acordes de 2 notas y sin el botón naranja |
-| **Fácil** | Máximo una nota por tiempo, sin acordes, solo verde, rojo y amarillo |
+👉 **https://ko-fi.com/acloshh**
 
-Se conservan el Star Power y los solos. En batería se prioriza tocar los tambores sobre el bombo. Funciona con charts `.chart` y `.mid`, para guitarra, bajo, rítmica, teclado y batería.
+---
 
-Son reducciones automáticas: se pueden jugar, pero no son tan pulidas como las hechas a mano por un charter.
+## 🙏 Credits & Acknowledgments
 
-## Créditos
+- **CH AI Studio V12 (AI Engine, Pro Drums V12, Guitar Transformer V12, Bass V1, Community Pro Drums Injector, EMHX Calibration & Studio UI):** Built and trained by **[acloshh](https://github.com/acloshh)**.
+- **Original Base Web Finder:** Forked from [CH Buscador](https://github.com/alejandrocastellanos/song-finder-clone-hero) by Alejandro Castellanos.
+- **Song Database & Search API:** [Chorus Encore](https://www.enchor.us) and all community charters (original charter credits are always preserved).
+- **Audio Separation & Beat Tracking:** [audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer-SW & MDX23C-DrumSep), [Demucs](https://github.com/facebookresearch/demucs), and [Beat This!](https://github.com/CPJKU/beat_this).
+- **`.sng` Packaging:** [SngFileFormat](https://github.com/mdsitton/SngFileFormat) · **Lyrics:** [LRCLIB](https://lrclib.net).
 
-- Canciones y buscador: [Chorus Encore](https://www.enchor.us), de la comunidad de Clone Hero. Los charts son obra de sus autores (se muestra el nombre de cada uno).
-- Formato `.sng`: [SngFileFormat](https://github.com/mdsitton/SngFileFormat).
-
-Este proyecto no está afiliado a Clone Hero ni a Chorus Encore. Úsalo con moderación: descarga lo que vayas a tocar.
-
-## Estadísticas públicas (Supabase)
-
-El contador de descargas, "Lo más descargado" (por semana e histórico) y las valoraciones se guardan en Supabase (`community.js`). La estructura está en `supabase/schema.sql`. La web usa solo la clave pública: las tablas no se pueden leer ni cambiar directamente, únicamente a través de esas funciones. Solo cuenta lo que pasa en la página publicada, una vez por canción, navegador y día. No se guardan datos personales, y como no hay cuentas de usuario estas cifras son orientativas.
+*This project is not affiliated with Clone Hero, Harmonix, or Chorus Encore.*
