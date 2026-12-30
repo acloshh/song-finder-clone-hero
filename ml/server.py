@@ -789,6 +789,14 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def _private_network_access_mw(request: Request, call_next):
+    response = await call_next(request)
+    if not PUBLIC_QUOTA_ENABLED:
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
+
+
 @app.on_event("startup")
 def _startup_load() -> None:
     # Preload ONNX + HTDemucs weights so the first request responds immediately

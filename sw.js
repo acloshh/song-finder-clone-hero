@@ -1,5 +1,5 @@
 /* Caches the app itself so it opens offline and installs as an app. Songs and AI API calls always go to the network. */
-const CACHE = 'chb-v29-polish';
+const CACHE = 'chb-v30-pna';
 const SHELL = ['./', 'index.html', 'i18n.js', 'app.js', 'analytics.js', 'community.js', 'core/chb-core.js', 'packs.js', 'fx.js', 'preview.js', 'autochart.js', 'manifest.webmanifest', 'icons/favicon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {

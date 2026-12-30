@@ -223,7 +223,8 @@ async function initAiStatus(explicitUrl = null) {
   } else if (isLocalHost && location.protocol.startsWith('http')) {
     candidates.push({ base: '', ms: 1800 });
   } else {
-    candidates.push({ base: LOCAL_API_URL, ms: 1200 });
+    candidates.push({ base: LOCAL_API_URL, ms: 2500 });
+    candidates.push({ base: 'http://localhost:8080', ms: 1800 });
     if (DEFAULT_CLOUD_API_URL) candidates.push({ base: cleanApiUrl(DEFAULT_CLOUD_API_URL), ms: 5000 });
   }
 
