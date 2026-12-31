@@ -98,7 +98,7 @@ def main() -> None:
         mono.tofile(td / "mono.bin")
         print(f"Extracted Jaze full mix: total={full_dur:.1f}s, testing first {dur:.1f}s")
 
-        # Stage 1: JS DSP computes BeatThis Mel, Drums Mel, Bass V1 features
+        # Stage 1: JS DSP computes BeatThis Mel, Drums Mel, Bass V1, and Guitar 3-ch + BasicPitch windows
         js_dsp = f"""
 const fs = require('fs');
 const DSP = require('./webgpu-dsp.js');
@@ -109,16 +109,26 @@ const mono22 = DSP.resampleMono(mono, 44100, 22050);
 const bt = DSP.computeMelFromBank(mono22, banks.beat_this_mel);
 const dm = DSP.computeMelFromBank(DSP.peakNormalizeMono(mono, 0.95), banks.drums_mel);
 const ba = DSP.computeBassV1Features(mono, banks.bass_wide_mel, banks.bass_tight_mel);
+const g3 = DSP.computeGuitarAudioFeatures(mono, banks.guitar_fast_mel, banks.guitar_cq);
+const bpw = DSP.prepareBasicPitchWindows(mono, mono22);
 fs.writeFileSync('{td}/bt_spect.bin', Buffer.from(bt.data.buffer, bt.data.byteOffset, bt.data.byteLength));
 fs.writeFileSync('{td}/dm_mel.bin', Buffer.from(dm.data.buffer, dm.data.byteOffset, dm.data.byteLength));
 fs.writeFileSync('{td}/ba_f3.bin', Buffer.from(ba.data.buffer, ba.data.byteOffset, ba.data.byteLength));
-fs.writeFileSync('{td}/shapes.json', JSON.stringify({{ btT: bt.T, dmT: dm.T, baT: ba.T }}));
+fs.writeFileSync('{td}/g_ch0.bin', Buffer.from(g3.ch0.buffer, g3.ch0.byteOffset, g3.ch0.byteLength));
+fs.writeFileSync('{td}/g_ch1.bin', Buffer.from(g3.ch1.buffer, g3.ch1.byteOffset, g3.ch1.byteLength));
+fs.writeFileSync('{td}/g_ch2.bin', Buffer.from(g3.ch2.buffer, g3.ch2.byteOffset, g3.ch2.byteLength));
+fs.writeFileSync('{td}/bp_pad.bin', Buffer.from(bpw.padded.buffer, bpw.padded.byteOffset, bpw.padded.byteLength));
+fs.writeFileSync('{td}/shapes.json', JSON.stringify({{ btT: bt.T, dmT: dm.T, baT: ba.T, gT: g3.T, origLen: bpw.origLen, nWin: bpw.nWin, winLen: bpw.winLen, hopSize: bpw.hopSize }}));
 """
         subprocess.run(["node", "-e", js_dsp], check=True)
         sh = json.loads((td / "shapes.json").read_text())
         bt_spect = np.fromfile(td / "bt_spect.bin", dtype=np.float32).reshape(sh["btT"], 128)
         dm_mel = np.fromfile(td / "dm_mel.bin", dtype=np.float32).reshape(sh["dmT"], 128)
         ba_f3 = np.fromfile(td / "ba_f3.bin", dtype=np.float32).reshape(3, sh["baT"], 96)
+        g_ch0 = np.fromfile(td / "g_ch0.bin", dtype=np.float32).reshape(sh["gT"], 128)
+        g_ch1 = np.fromfile(td / "g_ch1.bin", dtype=np.float32).reshape(sh["gT"], 128)
+        g_ch2 = np.fromfile(td / "g_ch2.bin", dtype=np.float32).reshape(sh["gT"], 128)
+        bp_pad = np.fromfile(td / "bp_pad.bin", dtype=np.float32)
 
         # Stage 2: Run exported Beat This! ONNX FP16
         s_bt = ort.InferenceSession(str(ONNX_DIR / man["models"]["beat_this"]["file"]), providers=["CPUExecutionProvider"])
@@ -221,6 +231,58 @@ fs.writeFileSync('{td}/shapes.json', JSON.stringify({{ btT: bt.T, dmT: dm.T, baT
         acc_b /= np.maximum(w_ba[:, None], 1e-6)
         del s_ba
 
+        # Stage 5b: Run Basic Pitch ONNX (225 KB) -> JS Projection -> GuitarWebGPU_V1 FP16 ONNX!
+        Tg = sh["gT"]
+        s_bp = ort.InferenceSession(str(ONNX_DIR / man["models"]["basic_pitch"]["file"]), providers=["CPUExecutionProvider"])
+        wins = []
+        for wi in range(sh["nWin"]):
+            st_w = wi * sh["hopSize"]
+            sl = bp_pad[st_w : st_w + sh["winLen"]]
+            if len(sl) < sh["winLen"]:
+                sl = np.pad(sl, (0, sh["winLen"] - len(sl)))
+            wins.append(sl[:, None])
+        raw_n, raw_o = s_bp.run(
+            ["StatefulPartitionedCall:1", "StatefulPartitionedCall:2"],
+            {"serving_default_input_2:0": np.stack(wins, axis=0).astype(np.float32)},
+        )
+        raw_n.astype(np.float32).tofile(td / "bp_rn.bin")
+        raw_o.astype(np.float32).tofile(td / "bp_ro.bin")
+        del s_bp
+
+        js_bp = f"""
+const fs = require('fs');
+const DSP = require('./webgpu-dsp.js');
+const rf = p => {{ const b = fs.readFileSync(p); return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4); }};
+const out = DSP.projectBasicPitchTo128(rf('{td}/bp_rn.bin'), rf('{td}/bp_ro.bin'), {sh['nWin']}, {sh['origLen']}, {Tg});
+fs.writeFileSync('{td}/g_bpn.bin', Buffer.from(out.bpNote128.buffer));
+fs.writeFileSync('{td}/g_bpo.bin', Buffer.from(out.bpOnset128.buffer));
+"""
+        subprocess.run(["node", "-e", js_bp], check=True)
+        g_bpn = np.fromfile(td / "g_bpn.bin", dtype=np.float32).reshape(Tg, 128)
+        g_bpo = np.fromfile(td / "g_bpo.bin", dtype=np.float32).reshape(Tg, 128)
+        g_f5 = np.stack([g_ch0, g_ch1, g_ch2, g_bpn, g_bpo], axis=0)
+
+        s_g = ort.InferenceSession(str(ONNX_DIR / man["models"]["guitar_v1"]["file"]), providers=["CPUExecutionProvider"])
+        acc_g = np.zeros((Tg, 29), dtype=np.float32)
+        w_g = np.zeros(Tg, dtype=np.float32)
+        for st in _chunk_starts(Tg, 1024, 0.25):
+            en = min(Tg, st + 1024)
+            alen = en - st
+            seg = g_f5[:, st:en, :]
+            if alen < 1024:
+                seg = np.pad(seg, ((0, 0), (0, 1024 - alen), (0, 0)), mode="edge")
+            pr = s_g.run(["probs"], {"mel": seg[None]})[0][0, :alen]
+            w = w1024[:alen]
+            if st == 0:
+                w = np.ones(alen, dtype=np.float32) if Tg <= 1024 else np.where(np.arange(alen) < 512, 1.0, w)
+            if en == Tg and Tg > 1024:
+                w = np.where(np.arange(alen) >= alen // 2, 1.0, w)
+            acc_g[st:en] += pr * w[:, None]
+            w_g[st:en] += w
+        acc_g /= np.maximum(w_g[:, None], 1e-6)
+        acc_g.astype(np.float32).tofile(td / "gtr_p.bin")
+        del s_g
+
         # Stage 6: Run JS Refiner Prep -> Refiner FP16 ONNX (2-pass) -> JS Decoders -> EMHX -> .sng round-trip!
         acc_f7.astype(np.float32).tofile(td / "f7.bin")
         acc_q3.astype(np.float32).tofile(td / "q3.bin")
@@ -277,27 +339,37 @@ const fs = require('fs');
 const DSP = require('./webgpu-dsp.js');
 const CHB = require('./core/chb-core.js');
 const rf = p => {{ const b = fs.readFileSync(p); return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4); }};
-const btB = rf('{td}/bt_b.bin'), btD = rf('{td}/bt_d.bin'), pr = rf('{td}/probs.bin'), p2 = rf('{td}/ref_pred2.bin'), bp = rf('{td}/bass_p.bin');
+const btB = rf('{td}/bt_b.bin'), btD = rf('{td}/bt_d.bin'), pr = rf('{td}/probs.bin'), p2 = rf('{td}/ref_pred2.bin'), bp = rf('{td}/bass_p.bin'), gp = rf('{td}/gtr_p.bin'), gch1 = rf('{td}/g_ch1.bin'), gbpn = rf('{td}/g_bpn.bin');
 const rm = JSON.parse(fs.readFileSync('{td}/ref_meta.json', 'utf8'));
 const man = JSON.parse(fs.readFileSync('{ONNX_DIR}/webgpu_manifest.json', 'utf8'));
 
 const beatRes = DSP.decodeBeatThisLogits(btB, btD, {dur:.3f}, null);
 const refined = DSP.spliceRefinedProbs(pr, rm.cands, p2, man.models.drum_refiner.class_weights, {T});
 const hits = DSP.probsToDrumHits(refined, {T}, man.models.drums_conformer.val_thresholds, {{ sensitivity: 2, bpm: beatRes.bpm }});
+const introDrumHits = hits.filter(h => h.t < 25.0).length;
+const grooveDrumHits = hits.filter(h => h.t >= 25.0).length;
 const qDrums = DSP.quantizeDrumHits(hits, beatRes.clock.toTick, beatRes.clock.toSec, {{ res: 192 }});
 const dEmhx = DSP.downchartProDrumsEMHX(qDrums, {{ bpm: beatRes.bpm, downbeatTick: beatRes.clock.downbeatTick, res: 192 }});
 
 const bExp = DSP.decodeBassV1Probs(bp, {Tb}, beatRes.clock.toTick, beatRes.clock.toSec, {{ duration: {dur:.3f}, sensitivity: 2, res: 192, onsetTh: 0.40 }});
 const bEmhx = DSP.downchartFiveFretEMHX(bExp, {{ bpm: beatRes.bpm, downbeatTick: beatRes.clock.downbeatTick, res: 192, isBass: true }});
 
-const chartTxt = DSP.buildFullChartText({{ name: 'Las Consecuencias', artist: 'Jaze', musicStream: 'song.ogg', clock: beatRes.clock, drumsEmhx: dEmhx, bassEmhx: bEmhx, guitarEmhx: null }});
+const gExp = DSP.decodeGuitarV9Probs(gp, {Tg}, beatRes.clock.toTick, beatRes.clock.toSec, {{ ch1Cq: gch1, bpNote128: gbpn, duration: {dur:.3f}, sensitivity: 2, res: 192, downbeatTick: beatRes.clock.downbeatTick, onsetTh: Math.min(0.49, man.models.guitar_v1.onset_th || 0.48) }});
+const gEmhx = DSP.downchartFiveFretEMHX(gExp, {{ bpm: beatRes.bpm, downbeatTick: beatRes.clock.downbeatTick, res: 192, isBass: false }});
+const gShapes = {{}};
+for (const n of gEmhx.expert) {{ const k = n.lanes.join(','); gShapes[k] = (gShapes[k] || 0) + 1; }}
+
+const chartTxt = DSP.buildFullChartText({{ name: 'Las Consecuencias', artist: 'Jaze', musicStream: 'song.ogg', clock: beatRes.clock, drumsEmhx: dEmhx, bassEmhx: bEmhx, guitarEmhx: gEmhx }});
 const sngOut = CHB.writeSng({{ version: 1, meta: [['name', 'Las Consecuencias'], ['artist', 'Jaze'], ['pro_drums', 'True']], files: [{{ name: 'notes.chart', data: new TextEncoder().encode(chartTxt) }}] }});
 const parsed = CHB.readSng(sngOut);
 const diffs = CHB.sngDifficulties(parsed);
 console.log(JSON.stringify({{
   bpm: beatRes.bpm, isClick: beatRes.isClick, timeSig: beatRes.timeSig,
   refinerCands: rm.N,
+  jazeIntroDrums_0_25s: introDrumHits,
+  jazeGrooveDrums_25_45s: grooveDrumHits,
   drums: {{ X: dEmhx.expert.length, H: dEmhx.hard.length, M: dEmhx.medium.length, E: dEmhx.easy.length }},
+  guitar: {{ X: gEmhx.expert.length, H: gEmhx.hard.length, M: gEmhx.medium.length, E: gEmhx.easy.length, chords: gEmhx.expert.filter(n => n.lanes.length >= 2).length, sus: gEmhx.expert.filter(n => n.len > 0).length, taps: gEmhx.expert.filter(n => n.tap).length, hopos: gEmhx.expert.filter(n => n.hopo).length, topShapes: Object.entries(gShapes).sort((a,b) => b[1]-a[1]).slice(0,8) }},
   bass: {{ X: bEmhx.expert.length, H: bEmhx.hard.length, M: bEmhx.medium.length, E: bEmhx.easy.length }},
   parsedDiffs: diffs,
 }}, null, 2));

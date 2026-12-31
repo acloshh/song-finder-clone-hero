@@ -1,7 +1,7 @@
 /* CH AI Studio — Browser WebGPU / ONNX Runtime Web Inference Worker.
-   Runs Beat This!, MelSplitDrumsV1, DrumsConformerV12, DrumOnsetRefinerV11, and Bass V1
-   100% locally on the user's GPU via WebGPU (with automatic WASM CPU fallback).
-   Models are streamed once from public Hugging Face with live progress and cached in Cache API. */
+   Runs Beat This!, MelSplitDrumsV1, DrumsConformerV12, DrumOnsetRefinerV11,
+   Basic Pitch + GuitarWebGPU_V1, and Bass V1 100% locally on the user's GPU via WebGPU
+   (with automatic WASM CPU fallback). Models stream once from public Hugging Face into Cache API. */
 'use strict';
 
 importScripts('webgpu-dsp.js', 'core/chb-core.js');
@@ -66,16 +66,28 @@ async function openModelCache() {
   return null;
 }
 
-async function fetchCachedBytes(filename, { onBytes = null, forceNetwork = false } = {}) {
+async function fetchCachedBytes(filename, { onBytes = null, forceNetwork = false, cacheTag = '' } = {}) {
   const url = `${modelBaseUrl.replace(/\/+$/, '')}/${filename}`;
+  const cacheKey = cacheTag ? `${url}?v=${cacheTag}` : url;
   const cache = await openModelCache();
   if (cache && !forceNetwork) {
-    const hit = await cache.match(url);
+    const hit = await cache.match(cacheKey);
     if (hit && hit.ok) {
       const buf = new Uint8Array(await hit.arrayBuffer());
       if (buf.byteLength > 0) {
         if (onBytes) onBytes(buf.byteLength, buf.byteLength, true);
         return buf;
+      }
+    }
+    // Backward compatibility: if un-tagged Phase 1 cached file exists AND sha didn't change (e.g. drums_conformer/beat_this/bass_v1), reuse it!
+    if (cacheTag) {
+      const oldHit = await cache.match(url);
+      if (oldHit && oldHit.ok && !filename.startsWith('melsplit_drums')) {
+        const buf = new Uint8Array(await oldHit.arrayBuffer());
+        if (buf.byteLength > 0) {
+          if (onBytes) onBytes(buf.byteLength, buf.byteLength, true);
+          return buf;
+        }
       }
     }
   }
@@ -111,7 +123,7 @@ async function fetchCachedBytes(filename, { onBytes = null, forceNetwork = false
 
   if (cache) {
     try {
-      await cache.put(url, new Response(data, {
+      await cache.put(cacheKey, new Response(data, {
         headers: { 'Content-Type': filename.endsWith('.json') ? 'application/json' : 'application/octet-stream' },
       }));
     } catch (_) {}
@@ -121,12 +133,26 @@ async function fetchCachedBytes(filename, { onBytes = null, forceNetwork = false
 
 async function ensureManifestAndBanks() {
   if (!manifestCache) {
-    const b = await fetchCachedBytes('webgpu_manifest.json', { forceNetwork: false });
+    // Always try network first for tiny manifest (~5 KB) so Phase 1 users seamlessly pick up Phase 2 Guitar models!
+    let b;
+    try {
+      b = await fetchCachedBytes('webgpu_manifest.json', { forceNetwork: true });
+    } catch (_) {
+      b = await fetchCachedBytes('webgpu_manifest.json', { forceNetwork: false });
+    }
     manifestCache = JSON.parse(new TextDecoder('utf-8').decode(b));
   }
   if (!melBanksCache) {
-    const b = await fetchCachedBytes(manifestCache.mel_banks?.file || 'mel_banks.json');
-    melBanksCache = JSON.parse(new TextDecoder('utf-8').decode(b));
+    const bankFile = manifestCache.mel_banks?.file || 'mel_banks.json';
+    let b = await fetchCachedBytes(bankFile, { forceNetwork: false });
+    let parsed = JSON.parse(new TextDecoder('utf-8').decode(b));
+    if (!parsed.guitar_cq || !parsed.guitar_fast_mel) {
+      try {
+        b = await fetchCachedBytes(bankFile, { forceNetwork: true });
+        parsed = JSON.parse(new TextDecoder('utf-8').decode(b));
+      } catch (_) {}
+    }
+    melBanksCache = parsed;
   }
   return { manifest: manifestCache, banks: melBanksCache };
 }
@@ -170,6 +196,7 @@ async function createSession(modelKey, { id, pctStart, pctSpan, keepCached = fal
   if (!meta) throw new Error(`Model '${modelKey}' missing from webgpu_manifest.json`);
 
   const bytes = await fetchCachedBytes(meta.file, {
+    cacheTag: meta.sha256 ? String(meta.sha256).slice(0, 8) : '',
     onBytes: (loaded, total, fromCache) => {
       if (!id) return;
       const mbL = (loaded / 1048576).toFixed(1);
@@ -242,7 +269,7 @@ async function runBeatThis(mono44k, duration, bpmOverride, id, pctBase, pctSpan)
   const mono22k = CHB_DSP.resampleMono(mono44k, 44100, 22050);
   const { data: spect, T } = CHB_DSP.computeMelFromBank(mono22k, banks.beat_this_mel);
   if (T < 16) {
-    return CHB_DSP.decodeBeatThisLogits(new Float32Array(0), new Float32Array(0), duration, bpmOverride);
+    return { ...CHB_DSP.decodeBeatThisLogits(new Float32Array(0), new Float32Array(0), duration, bpmOverride), mono22k };
   }
 
   const sess = await createSession('beat_this', { id, pctStart: pctBase, pctSpan: pctSpan * 0.35 });
@@ -295,7 +322,7 @@ async function runBeatThis(mono44k, duration, bpmOverride, id, pctBase, pctSpan)
   } finally {
     await releaseSession(sess, false);
   }
-  return CHB_DSP.decodeBeatThisLogits(beatOut, dbOut, duration, bpmOverride);
+  return { ...CHB_DSP.decodeBeatThisLogits(beatOut, dbOut, duration, bpmOverride), mono22k };
 }
 
 async function runMelSplitAndProDrums(drumsMono44k, { isIsolated = false, id, pctBase, pctSpan }) {
@@ -541,6 +568,115 @@ async function runBassV1(bassMono44k, { id, pctBase, pctSpan }) {
     for (let k = 0; k < 27; k++) acc[t * 27 + k] *= inv;
   }
   return { probs27: acc, T, onsetTh: manifest.models?.bass_v1?.onset_th || 0.40 };
+}
+
+async function runGuitarWebGPU(mono44k, mono22k, { id, pctBase, pctSpan }) {
+  const { manifest, banks } = await ensureManifestAndBanks();
+  const ort = self.ort;
+  if (!manifest.models?.guitar_v1 || !banks.guitar_fast_mel || !banks.guitar_cq) {
+    throw new Error('Modelo de Guitarra IA WebGPU no disponible en el manifiesto.');
+  }
+
+  postProg(id, 'guitar_dsp', pctBase, 'Extrayendo frecuencias y armónicos de guitarra (Log-CQ 24-bin/oct)...');
+  const { ch0, ch1, ch2, T } = CHB_DSP.computeGuitarAudioFeatures(mono44k, banks.guitar_fast_mel, banks.guitar_cq);
+  if (T < 16) return { probs29: new Float32Array(0), T: 0, ch1Cq: ch1, onsetTh: 0.45 };
+
+  // 1. Spotify Basic Pitch ONNX (225 KB) -> polyphonic pitch note & onset piano-rolls aligned to Log-CQ
+  let bpNote128 = new Float32Array(T * 128);
+  let bpOnset128 = new Float32Array(T * 128);
+  if (manifest.models?.basic_pitch) {
+    const bpSess = await createSession('basic_pitch', { id, pctStart: pctBase + pctSpan * 0.08, pctSpan: pctSpan * 0.06 });
+    const bpw = CHB_DSP.prepareBasicPitchWindows(mono44k, mono22k);
+    const { padded, origLen, nWin, winLen, hopSize, nOlapFrames } = bpw;
+    const rawNote = new Float32Array(nWin * 172 * 88);
+    const rawOnset = new Float32Array(nWin * 172 * 88);
+    const batchSz = activeBackend === 'webgpu' ? 6 : 4;
+    const winBuf = new Float32Array(batchSz * winLen);
+
+    try {
+      for (let st = 0; st < nWin; st += batchSz) {
+        const cnt = Math.min(batchSz, nWin - st);
+        for (let b = 0; b < cnt; b++) {
+          const srcOff = (st + b) * hopSize;
+          const avail = Math.min(winLen, Math.max(0, padded.length - srcOff));
+          const dstOff = b * winLen;
+          if (avail > 0) winBuf.set(padded.subarray(srcOff, srcOff + avail), dstOff);
+          if (avail < winLen) winBuf.fill(0.0, dstOff + avail, dstOff + winLen);
+        }
+        const slice = cnt === batchSz ? winBuf : winBuf.subarray(0, cnt * winLen);
+        const inp = new ort.Tensor('float32', slice, [cnt, winLen, 1]);
+        const res = await bpSess.run({ 'serving_default_input_2:0': inp }, ['StatefulPartitionedCall:1', 'StatefulPartitionedCall:2']);
+        rawNote.set(res['StatefulPartitionedCall:1'].data, st * 172 * 88);
+        rawOnset.set(res['StatefulPartitionedCall:2'].data, st * 172 * 88);
+        inp.dispose?.();
+        res['StatefulPartitionedCall:1'].dispose?.();
+        res['StatefulPartitionedCall:2'].dispose?.();
+        postProg(
+          id, 'guitar_bp',
+          pctBase + pctSpan * (0.14 + 0.24 * (Math.min(nWin, st + cnt) / nWin)),
+          `Analizando notas polifónicas de guitarra (${Math.min(nWin, st + cnt)}/${nWin})...`
+        );
+      }
+    } finally {
+      await releaseSession(bpSess, false);
+    }
+    const proj = CHB_DSP.projectBasicPitchTo128(rawNote, rawOnset, nWin, origLen, T, nOlapFrames);
+    bpNote128 = proj.bpNote128;
+    bpOnset128 = proj.bpOnset128;
+  }
+
+  // 2. GuitarWebGPU_V1 (16.3 MB FP16) — chunked 1024 frames, 25% overlap, Hanning blend
+  const gSess = await createSession('guitar_v1', { id, pctStart: pctBase + pctSpan * 0.38, pctSpan: pctSpan * 0.16 });
+  const seg = manifest.models.guitar_v1.seg_frames || 1024;
+  const starts = _chunkStarts(T, seg, manifest.models.guitar_v1.overlap || 0.25);
+  const win = _hanningBlendWin(seg);
+  const acc = new Float32Array(T * 29);
+  const wSum = new Float32Array(T);
+  const segBuf = new Float32Array(5 * seg * 128);
+  const chans = [ch0, ch1, ch2, bpNote128, bpOnset128];
+  const strideDst = seg * 128;
+
+  try {
+    for (let si = 0; si < starts.length; si++) {
+      const st = starts[si];
+      const alen = Math.min(seg, T - st);
+      for (let c = 0; c < 5; c++) {
+        const src = chans[c];
+        const dOff = c * strideDst;
+        segBuf.set(src.subarray(st * 128, (st + alen) * 128), dOff);
+        if (alen < seg) {
+          const lastRow = src.subarray((st + alen - 1) * 128, (st + alen) * 128);
+          for (let t = alen; t < seg; t++) segBuf.set(lastRow, dOff + t * 128);
+        }
+      }
+      const inp = new ort.Tensor('float32', segBuf, [1, 5, seg, 128]);
+      const res = await gSess.run({ mel: inp });
+      const pr = res.probs.data; // (1, seg, 29)
+      for (let t = 0; t < alen; t++) {
+        let w = win[t];
+        if (st === 0 && (T <= seg || t < (seg >> 1))) w = 1.0;
+        if (st + alen === T && T > seg && t >= (alen >> 1)) w = 1.0;
+        const ti = st + t;
+        wSum[ti] += w;
+        for (let k = 0; k < 29; k++) acc[ti * 29 + k] += pr[t * 29 + k] * w;
+      }
+      inp.dispose?.();
+      res.probs.dispose?.();
+      postProg(
+        id, 'guitar',
+        pctBase + pctSpan * (0.54 + 0.46 * ((si + 1) / starts.length)),
+        `Transcribiendo Guitarra IA (${activeBackend.toUpperCase()} · ${si + 1}/${starts.length})...`
+      );
+    }
+  } finally {
+    await releaseSession(gSess, false);
+  }
+
+  for (let t = 0; t < T; t++) {
+    const inv = 1.0 / Math.max(wSum[t], 1e-6);
+    for (let k = 0; k < 29; k++) acc[t * 29 + k] *= inv;
+  }
+  return { probs29: acc, T, ch1Cq: ch1, bpNote128, onsetTh: Math.min(0.49, manifest.models.guitar_v1.onset_th || 0.48) };
 }
 
 /* =========================================================================
@@ -857,119 +993,8 @@ async function handleCommunityInject(msg) {
 }
 
 /* =========================================================================
-   Pipeline B: Full Audio-to-Chart (Beat This! + Pro Drums + Bass V1 + Guitar)
+   Pipeline B: Full Audio-to-Chart (Beat This! + Pro Drums + Neural Guitar + Bass)
    ========================================================================= */
-function buildTempoLockedGuitarExpert(mono44k, beatRes, duration, sensitivity) {
-  // Fast spectral-flux + pitch-centroid guitar track strictly locked to Beat This! neural SyncTrack
-  // (Phase 2 will upgrade this branch to GuitarTransformerV12 ONNX WebGPU!)
-  const { clock, bpm } = beatRes;
-  const y = CHB_DSP.peakNormalizeMono(mono44k, 0.95);
-  const hop = 441, nFft = 2048;
-  const nBins = (nFft >> 1) + 1;
-  const T = Math.max(0, Math.floor((y.length - nFft) / hop) + 1);
-  if (T < 16) return [];
-
-  // Use simple mid-band (160..3200 Hz) energy & centroid via 2048-point FFT on 44.1kHz
-  const bLo = Math.max(2, Math.floor((160 * nFft) / 44100));
-  const bHi = Math.min(nBins - 1, Math.ceil((3200 * nFft) / 44100));
-  const flux = new Float32Array(T);
-  const cent = new Float32Array(T);
-  const prevMag = new Float32Array(bHi - bLo + 1);
-
-  // Reuse WebGPU DSP FFT via tiny helper on 1024-step or direct 2048 Hann window
-  const hann = new Float32Array(nFft);
-  for (let i = 0; i < nFft; i++) hann[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / nFft);
-  // Compute flux with downsample-2 1024-pt FFT? Even better: compute mel_drums mid-bins (mels 18..88 = 180..3500 Hz)!
-  // Zero extra FFT needed — we already have `drums_mel`! Return sentinel to caller if called with mel!
-  return null;
-}
-
-function guitarFromMixMel(mixMelTF, T, beatRes, duration, sensitivity) {
-  const { clock } = beatRes;
-  // Mid-band mel bins 18..86 cover ~180 Hz .. ~3600 Hz (guitar & lead harmonic range!)
-  const mLo = 18, mHi = 86;
-  const flux = new Float32Array(T);
-  const cent = new Float32Array(T);
-  const energy = new Float32Array(T);
-  for (let t = 1; t < T; t++) {
-    let fSum = 0, cNum = 0, cDen = 0;
-    const cur = t * 128, prev = (t - 1) * 128;
-    for (let m = mLo; m <= mHi; m++) {
-      const v = mixMelTF[cur + m];
-      const d = v - mixMelTF[prev + m];
-      if (d > 0) fSum += d;
-      const w = Math.exp(Math.max(-8, Math.min(4, v)));
-      cNum += w * (m - mLo);
-      cDen += w;
-    }
-    flux[t] = fSum;
-    energy[t] = Math.log(cDen + 1e-6);
-    cent[t] = cDen > 1e-6 ? cNum / cDen : (mHi - mLo) * 0.5;
-  }
-  const sortedFlux = Float32Array.from(flux).sort();
-  const p95 = Math.max(1e-3, sortedFlux[Math.floor(T * 0.95)]);
-  const normFlux = new Float32Array(T);
-  for (let t = 0; t < T; t++) normFlux[t] = Math.min(2.0, flux[t] / p95);
-
-  const sens = Math.max(0, Math.min(3, sensitivity | 0));
-  const th = [0.58, 0.46, 0.36, 0.28][sens];
-  const minGap = [12, 9, 7, 5][sens];
-  const times = CHB_DSP.pickPeaks(normFlux, th, minGap, { fps: 100.0 }).filter(t => t < duration - 0.1);
-  if (times.length < 8) return [];
-
-  const qts = CHB_DSP.computeQuantizedTicks(times, clock.toTick, clock.toSec, { res: clock.res, antiDriftSec: 0.036, allow64th: false });
-  const byTick = new Map();
-  for (let i = 0; i < times.length; i++) {
-    const f = Math.min(T - 1, Math.max(0, Math.round(times[i] * 100)));
-    const str = normFlux[f];
-    const prev = byTick.get(qts[i]);
-    if (!prev || str > prev[1]) byTick.set(qts[i], [times[i], str, f]);
-  }
-  const items = [...byTick.keys()].sort((a, b) => a - b).map(tk => [tk, ...byTick.get(tk)]);
-  const cVals = items.map(it => cent[it[3]]);
-  const cSorted = Float64Array.from(cVals).sort();
-  const cLo = cSorted[Math.floor(cSorted.length * 0.12)] || 10;
-  const cHi = Math.max(cLo + 6, cSorted[Math.floor(cSorted.length * 0.88)] || 45);
-
-  const notes = [];
-  let prevFret = 1;
-  for (let i = 0; i < items.length; i++) {
-    const [tk, tSec, str, f] = items[i];
-    const normC = Math.max(0, Math.min(1, (cent[f] - cLo) / (cHi - cLo)));
-    let fret = Math.min(4, Math.max(0, Math.round(normC * 4)));
-    // Smooth impossible leaps on fast notes
-    if (i > 0 && tSec - items[i - 1][1] < 0.16 && Math.abs(fret - prevFret) > 2) {
-      fret = prevFret + Math.sign(fret - prevFret) * 2;
-    }
-    const isStrongBeat = tk % clock.res === 0;
-    const isChord = isStrongBeat && str >= 0.95 && fret <= 2 && (i === 0 || tSec - items[i - 1][1] >= 0.25);
-    const lanes = isChord ? [fret, fret + 2] : [fret];
-    prevFret = fret;
-
-    // Sustain when gap >= 1 beat and energy holds
-    let noteLen = 0;
-    const nxtTk = i + 1 < items.length ? items[i + 1][0] : tk + 4 * clock.res;
-    const gap = nxtTk - tk;
-    if (gap >= clock.res) {
-      const e0 = energy[f];
-      let endF = f;
-      const maxF = Math.min(T - 1, f + 180);
-      for (let fi = f + 6; fi < maxF; fi++) {
-        if (energy[fi] >= e0 - 1.2) endF = fi;
-        else break;
-      }
-      if (endF > f + 24) {
-        const rawLen = Math.max(0, clock.toTick(endF / 100.0) - tk);
-        const maxLen = gap - Math.round(clock.res / 8);
-        const qLen = Math.floor(Math.min(rawLen, maxLen) / (clock.res / 4)) * (clock.res / 4);
-        if (qLen >= Math.round(clock.res * 0.75)) noteLen = Math.round(qLen);
-      }
-    }
-    notes.push({ tick: tk, t: tSec, lanes, len: noteLen });
-  }
-  return notes;
-}
-
 function encodeMonoWav16(samples, sampleRate = 44100) {
   const n = samples.length;
   const buf = new ArrayBuffer(44 + n * 2);
@@ -998,14 +1023,14 @@ async function handleAudioToChart(msg) {
   const enc = new TextEncoder();
 
   // 1. Neural Beat This! tempo & downbeat grid
-  const beatRes = await runBeatThis(mono44k, duration, bpmOverride, id, 3, 20);
+  const beatRes = await runBeatThis(mono44k, duration, bpmOverride, id, 3, 15);
   const clock = beatRes.clock;
 
   // 2. Pro Drums (MelSplitDrumsV1 -> DrumsConformerV12 -> DrumOnsetRefinerV11)
   let drumsEmhx = null, drumHitsCount = 0, cymbals = 0, toms = 0;
   if (includeDrums) {
     const dr = await runMelSplitAndProDrums(mono44k, {
-      isIsolated: false, id, pctBase: 23, pctSpan: includeBass ? 48 : 65,
+      isIsolated: false, id, pctBase: 18, pctSpan: includeBass ? 36 : 46,
     });
     const hits = CHB_DSP.probsToDrumHits(dr.probs, dr.T, dr.valThresholds, { sensitivity, bpm: beatRes.bpm, useDynamicGap: true });
     const expDrums = CHB_DSP.quantizeDrumHits(hits, clock.toTick, clock.toSec, { res: clock.res });
@@ -1018,7 +1043,8 @@ async function handleAudioToChart(msg) {
   // 3. Neural Bass V1
   let bassEmhx = null, bassCount = 0;
   if (includeBass) {
-    const bRes = await runBassV1(mono44k, { id, pctBase: includeDrums ? 71 : 25, pctSpan: 18 });
+    const bStart = includeDrums ? 54 : 18;
+    const bRes = await runBassV1(mono44k, { id, pctBase: bStart, pctSpan: 14 });
     const bExp = CHB_DSP.decodeBassV1Probs(bRes.probs27, bRes.T, clock.toTick, clock.toSec, {
       duration, sensitivity, res: clock.res, onsetTh: bRes.onsetTh,
     });
@@ -1028,11 +1054,18 @@ async function handleAudioToChart(msg) {
     }
   }
 
-  // 4. Tempo-locked Guitar track (aligned to Beat This! grid)
-  postProg(id, 'guitar', 90, 'Generando pista de guitarra sincronizada al grid Beat This!...');
-  const { banks } = await ensureManifestAndBanks();
-  const mixMel = CHB_DSP.computeMelFromBank(CHB_DSP.peakNormalizeMono(mono44k, 0.95), banks.drums_mel);
-  const gtrExp = guitarFromMixMel(mixMel.data, mixMel.T, beatRes, duration, sensitivity);
+  // 4. Neural Guitar IA (Basic Pitch 225 KB + GuitarWebGPU_V1 16.3 MB + Viterbi/Riff-Lock/HOPO-TAP)
+  const gStart = includeDrums ? (includeBass ? 68 : 64) : (includeBass ? 32 : 18);
+  const gRes = await runGuitarWebGPU(mono44k, beatRes.mono22k, { id, pctBase: gStart, pctSpan: 94 - gStart });
+  const gtrExp = CHB_DSP.decodeGuitarV9Probs(gRes.probs29, gRes.T, clock.toTick, clock.toSec, {
+    ch1Cq: gRes.ch1Cq,
+    bpNote128: gRes.bpNote128,
+    duration,
+    sensitivity,
+    res: clock.res,
+    downbeatTick: clock.downbeatTick,
+    onsetTh: gRes.onsetTh,
+  });
   const guitarEmhx = CHB_DSP.downchartFiveFretEMHX(gtrExp, { bpm: beatRes.bpm, downbeatTick: clock.downbeatTick, res: clock.res, isBass: false });
 
   // 5. Build .chart + .sng container

@@ -133,11 +133,13 @@ class MelSplitSongDataset(Dataset):
         seg_frames: int = 512,
         windows_per_song: int = 4,
         seed: int = 42,
+        drumless_prob: float = 0.0,
     ):
         self.npz_paths = list(npz_paths)
         self.seg_frames = int(seg_frames)
         self.windows_per_song = int(windows_per_song)
         self.base_seed = int(seed)
+        self.drumless_prob = float(drumless_prob)
         self.epoch = 0
 
     def set_epoch(self, ep: int) -> None:
@@ -195,7 +197,34 @@ class MelSplitSongDataset(Dataset):
             elif b_sl is not None and len(b_sl) < seg and len(b_sl) > 0:
                 b_sl = np.pad(b_sl, ((0, seg - len(b_sl)), (0, 0)), mode="edge")
 
-            mel_in, is_iso = _synthesize_mix_mel(f_sl[0], b_sl, rng, force_full_mix=False)
+            # Anti-hallucination drumless music branch: pure non-drum bleed (guitars/bass/vocals/keys) -> ZERO drums!
+            if (
+                self.drumless_prob > 0.0
+                and b_sl is not None
+                and len(b_sl) >= seg
+                and float(np.max(b_sl)) > -10.0
+                and rng.random() < self.drumless_prob
+            ):
+                b_mod = b_sl[:seg].copy()
+                # Add diverse EQ tilt/mid-bump & occasional percussive acoustic/bass transient coloration
+                bins = np.linspace(0.0, 1.0, b_mod.shape[1], dtype=np.float32)
+                if rng.random() < 0.75:
+                    tilt = float(rng.uniform(-1.3, 1.3)) * (bins - 0.5)
+                    mu = float(rng.uniform(0.10, 0.85))
+                    sig = float(rng.uniform(0.08, 0.25))
+                    bump = float(rng.uniform(-1.4, 1.6)) * np.exp(-0.5 * ((bins - mu) / sig) ** 2)
+                    b_mod = b_mod + (tilt + bump)[None, :]
+                p_b = np.maximum(0.0, np.exp(np.clip(b_mod, -14.0, 9.0)) - LOG_EPS)
+                g_glob = float(np.exp(rng.uniform(-1.1, 0.55)))
+                mel_in = np.log(np.maximum(0.0, g_glob * p_b) + LOG_EPS).astype(np.float32)
+                is_iso = 0.0
+                f_sl = np.full((7, seg, 128), -13.8155, dtype=np.float32)
+                q_sl = np.zeros((3, seg, 96), dtype=np.float32)
+                e_sl = np.zeros((6, seg), dtype=np.float32)
+                y_ev = np.zeros((seg, NUM_CLASSES), dtype=np.float32)
+            else:
+                mel_in, is_iso = _synthesize_mix_mel(f_sl[0], b_sl, rng, force_full_mix=False)
+                y_ev = _build_event_targets(ev_f, ev_c, st, seg)
 
             # Pack NCHW: x=(2, 128, seg), f7=(7, 128, seg), q=(3, 96, seg), e=(6, seg), y=(seg, 8)
             iso_plane = np.full((128, seg), is_iso, dtype=np.float32)
@@ -204,7 +233,7 @@ class MelSplitSongDataset(Dataset):
             f7s.append(np.transpose(f_sl, (0, 2, 1)))
             cqts.append(np.transpose(q_sl, (0, 2, 1)))
             env_l.append(e_sl)
-            ys.append(_build_event_targets(ev_f, ev_c, st, seg))
+            ys.append(y_ev)
 
         return (
             np.stack(xs, axis=0),
@@ -471,6 +500,8 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=1.2e-3)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--val-songs", type=int, default=25)
+    ap.add_argument("--drumless-prob", type=float, default=0.0, help="Fraction of pure drumless music windows -> silence (kills intro hallucinations)")
+    ap.add_argument("--init-weights", type=Path, default=None, help="Warm-start model weights from existing checkpoint (fresh optimizer)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--eval-blind", action="store_true")
     args = ap.parse_args()
@@ -510,7 +541,10 @@ def main() -> None:
         args.epochs = 1
         args.val_songs = 6
 
-    ds = MelSplitSongDataset(train_paths, seg_frames=args.seg_frames, windows_per_song=args.windows_per_song)
+    ds = MelSplitSongDataset(
+        train_paths, seg_frames=args.seg_frames, windows_per_song=args.windows_per_song,
+        drumless_prob=args.drumless_prob,
+    )
     loader = DataLoader(
         ds,
         batch_size=args.songs_per_batch,
@@ -542,7 +576,11 @@ def main() -> None:
     best_val_total = -1.0
     history = []
 
-    if (not args.dry_run) and last_ckpt.is_file():
+    if (not args.dry_run) and args.init_weights is not None and args.init_weights.is_file() and not last_ckpt.is_file():
+        ck_w = torch.load(args.init_weights, map_location="cpu", weights_only=False)
+        model.load_state_dict(ck_w["model_state_dict"])
+        print(f"Warm-started weights from {args.init_weights} (drumless_prob={args.drumless_prob:.2f})", flush=True)
+    elif (not args.dry_run) and last_ckpt.is_file():
         ck = torch.load(last_ckpt, map_location="cpu", weights_only=False)
         model.load_state_dict(ck["model_state_dict"])
         opt.load_state_dict(ck["opt_state_dict"])
@@ -611,13 +649,16 @@ def main() -> None:
                         pr_conf_lg = conformer(pf7_f[:db], pq3_f[:db], apply_temperature=False)["mc_onset_logits"]
                     pr_conf_lg_f = pr_conf_lg.float()
 
-                    peak_w = 1.0 + 3.0 * (gt_conf_p > 0.15).float()
+                    # Extra false-positive penalty on drumless windows so MelSplit never hallucinates kick/toms on acoustic/vocal intros
+                    is_drumless_w = (gt_y[:db].amax(dim=(1, 2), keepdim=True) < 0.01).float()
+                    peak_w = 1.0 + 3.0 * (gt_conf_p > 0.15).float() + 2.5 * is_drumless_w
+                    gt_conf_clean = gt_conf_p * (1.0 - is_drumless_w)
                     l_dist = (
-                        F.binary_cross_entropy_with_logits(pr_conf_lg_f / class_temps, gt_conf_p, reduction="none")
+                        F.binary_cross_entropy_with_logits(pr_conf_lg_f / class_temps, gt_conf_clean, reduction="none")
                         * cls_w * peak_w
                     ).mean()
                     bce_ev = F.binary_cross_entropy_with_logits(pr_conf_lg_f, gt_y[:db], pos_weight=pos_w, reduction="none")
-                    l_ev = (bce_ev * cls_w).mean()
+                    l_ev = (bce_ev * cls_w * (1.0 + 1.5 * is_drumless_w)).mean()
                     loss = 1.0 * l_mel + 0.8 * l_cqt + 0.6 * l_env + 2.4 * l_dist + 1.0 * l_ev
                 else:
                     l_dist = torch.zeros((), device=device)

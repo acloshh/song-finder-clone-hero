@@ -778,8 +778,8 @@ def _probe_audio_duration_sec(path: Path) -> float | None:
 app = FastAPI(title="CH AI Studio (by acloshh) — Pro Drums & Guitar IA V12")
 _cors_origins = ALLOWED_ORIGINS_LIST if (PUBLIC_QUOTA_ENABLED and (ALLOWED_ORIGINS_LIST or ALLOWED_ORIGIN_REGEX)) else ["*"]
 _cors_regex = ALLOWED_ORIGIN_REGEX if (PUBLIC_QUOTA_ENABLED and ALLOWED_ORIGIN_REGEX) else None
-app.add_middleware(
-    CORSMiddleware,
+import inspect as _inspect
+_cors_kwargs = dict(
     allow_origins=_cors_origins,
     allow_origin_regex=_cors_regex,
     allow_credentials=False,
@@ -787,6 +787,9 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["X-CHB-Summary", "Content-Disposition"],
 )
+if not PUBLIC_QUOTA_ENABLED and "allow_private_network" in _inspect.signature(CORSMiddleware.__init__).parameters:
+    _cors_kwargs["allow_private_network"] = True
+app.add_middleware(CORSMiddleware, **_cors_kwargs)
 
 
 @app.middleware("http")

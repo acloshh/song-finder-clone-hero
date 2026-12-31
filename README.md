@@ -14,9 +14,10 @@
 ## ✨ What's Included in CH AI Studio
 
 - ⚡ **In-Browser WebGPU Neural Engine (Zero Server, Unlimited):**
-  - Runs **`Beat This!`** (`39.8 MB` FP16), **`MelSplitDrumsV1`** (`8.0 MB` FP16, distilled directly from BS-RoFormer + DrumSep), **`Drums Conformer`** (`90.0 MB` FP16), **`Drum Onset Refiner`** (`5.9 MB` FP16, 2-pass), and **`Bass V1`** (`7.4 MB`) directly on the user's GPU via **ONNX Runtime Web (`WebGPU` with automatic `WASM` fallback)**.
-  - **One-time `151 MB` cached download** from public Hugging Face directly into browser Cache API; zero queues, zero daily quotas.
-  - **Frozen 60-Song Blind Test (raw full-mix audio, zero BS-RoFormer/DrumSep, ±50 ms):** **`75.42%` Total** (`82.55%` Micro / `68.30%` Macro / **`79.96%` on standard tracks** / **`77.02%` on fast & dense tracks**).
+  - Runs **`Beat This!`** (`39.8 MB` FP16), **`MelSplitDrumsV1`** (`8.0 MB` FP16, distilled from BS-RoFormer + DrumSep with anti-hallucination drumless silence training), **`Drums Conformer`** (`90.0 MB` FP16), **`Drum Onset Refiner`** (`5.9 MB` FP16, 2-pass), **`GuitarWebGPU_V1`** (`16.3 MB` FP16) + **Spotify Basic Pitch** (`225 KB`, polyphonic pitch contour + Viterbi/Riff-Lock/HOPO-TAP), and **`Bass V1`** (`7.4 MB`) directly on the user's GPU via **ONNX Runtime Web (`WebGPU` with automatic `WASM` fallback)**.
+  - **One-time `168 MB` cached download** from public Hugging Face directly into browser Cache API; zero queues, zero daily quotas.
+  - **Frozen 60-Song Pro Drums Blind Test (raw full-mix audio, zero BS-RoFormer/DrumSep, ±50 ms):** **`75.77%` Total** (`82.89%` Micro / `68.65%` Macro / **`80.88%` on standard tracks** / **`77.65%` on fast & dense tracks** / `0` false drum hits on drumless acoustic intros).
+  - **Frozen 20-Song Neural Guitar Blind Test (raw full-mix audio, 10 standard + 10 fast metal, ±50 ms):** **`64.06%` V12 Score** (`81.60%` Onset F1 / `69.30%` Chord F1 / `47.84%` Sustain F1 / `54.54%` Riff Consistency / `0.0055%` ergonomic violations; `75.55%` on isolated guitar stems).
 - 🥁 **Full Local Pro Drums (2-Model Pipeline + BS-RoFormer/DrumSep):**
   - **Stage 1:** Custom 46M-parameter **Drums Conformer** with Rotary Positional Embeddings (RoPE), 7-channel DrumSep Log-Mel + 3-channel Tom CQT features, and per-class Temperature Calibration.
   - **Stage 2:** 2-pass song-relative **Drum Onset Refiner** (`SE-ResNet` + neighbor context) for 8-class Pro Drums detection (`Kick`, `Snare`, `Hi-Hat`, `Ride`, `Crash`, `Tom 1`, `Tom 2`, `Floor Tom`), Viterbi cymbal groove coherence, and dynamic tempo beat-grid alignment (**Beat This!**).
@@ -39,10 +40,10 @@
 ## 🚀 Two Ways to Run the AI Engine
 
 ### 1. Plug & Play in the Browser — WebGPU (No Install, Unlimited)
-Open **https://acloshh.github.io/song-finder-clone-hero/** directly:
-- **Neural Pro Drums + Neural Bass + Beat This! Tempo Map:** runs **100% locally on your own GPU via WebGPU** (with automatic WASM fallback), with **zero daily limits and zero queues**. Models (`~151 MB`) download once from Hugging Face and stay cached in your browser.
+Open **https://acloshh.github.io/song-finder-clone-hero/** directly (recommended: **Chrome / Edge** for hardware WebGPU acceleration):
+- **Neural Pro Drums + Neural Guitar + Neural Bass + Beat This! Tempo Map:** runs **100% locally on your own GPU via WebGPU** (with automatic WASM fallback), with **zero daily limits and zero queues**. Models (`~168 MB`) download once from Hugging Face and stay cached in your browser.
 - **Search, Packs, Highway Preview, EMHX generation & 1-click downloads:** 100% free & unlimited in your browser.
-- Want to help fund future neural training (like bringing Neural Guitar Transformer to WebGPU next)? Support the project on **[Ko-fi](https://ko-fi.com/acloshh)**!
+- Want to help fund future neural training? Support the project on **[Ko-fi](https://ko-fi.com/acloshh)**!
 
 ### 2. Local AI Engine (Unlimited, 100% Private, GPU Accelerated)
 Run the exact same neural models on your own PC (**NVIDIA CUDA**, **AMD ROCm Linux**, **Windows DirectML**, or **CPU**) with **zero limits** and **zero file size / duration caps**:

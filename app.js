@@ -133,7 +133,8 @@ function renderWebGpuState(wg) {
   const cacheStr = cachedMb >= 20
     ? tr('banner_webgpu_cache_ok', { mb: Math.round(cachedMb) })
     : tr('banner_webgpu_cache_dl');
-  const vars = { backend: backendLabel, cache: cacheStr };
+  const wasmTip = isGpu ? '' : tr('banner_webgpu_wasm_tip');
+  const vars = { backend: backendLabel, cache: cacheStr + wasmTip };
   const kofiHref = esc(KOFI_URL);
 
   const pill = $('#enginePill');
@@ -284,13 +285,17 @@ async function initAiStatus(explicitUrl = null) {
 
   const isLocalHost = /^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(location.hostname);
   const candidates = [];
-  if (savedUrl) {
+  if (explicitUrl) {
     candidates.push({ base: savedUrl, ms: 8000 });
   } else if (isLocalHost && location.protocol.startsWith('http')) {
     candidates.push({ base: '', ms: 1800 });
   } else {
-    candidates.push({ base: LOCAL_API_URL, ms: 1800 });
-    candidates.push({ base: 'http://localhost:8080', ms: 1200 });
+    // Always check Local Python GPU (127.0.0.1:8080) FIRST so local PC users never get stuck on WebGPU/saved URL!
+    candidates.push({ base: LOCAL_API_URL, ms: 1500 });
+    candidates.push({ base: 'http://localhost:8080', ms: 1000 });
+    if (savedUrl && savedUrl !== LOCAL_API_URL && savedUrl !== 'http://localhost:8080') {
+      candidates.push({ base: savedUrl, ms: 6000 });
+    }
     // Only probe cloud fallback if browser doesn't support WebGPU/WASM engine
     if ((!webgpuInfo || !webgpuInfo.ready) && DEFAULT_CLOUD_API_URL) {
       candidates.push({ base: cleanApiUrl(DEFAULT_CLOUD_API_URL), ms: 35000 });
@@ -1749,6 +1754,17 @@ I18N.onChange(() => {
   if (p && p.lyrics !== undefined) $('#addLyrics').checked = p.lyrics;
   if (p && p.drums !== undefined) $('#addDrums').checked = p.drums;
   showBackground(); Analytics.init(); loadCommunity(); initAiStatus();
+  // Silently re-detect Local GPU (127.0.0.1:8080) when user returns to the tab after starting server.py
+  let _lastLocalRecheck = 0;
+  const _recheckLocalOnFocus = () => {
+    if (aiInfo && aiInfo.ready && !aiInfo.public_quota) return; // already on Local GPU
+    const now = Date.now();
+    if (now - _lastLocalRecheck < 12000) return;
+    _lastLocalRecheck = now;
+    initAiStatus().catch(() => { });
+  };
+  window.addEventListener('focus', _recheckLocalOnFocus);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) _recheckLocalOnFocus(); });
   updateSoundLabel();
   showFolder(); renderPacks(); renderSuggestions(); render();
   const qs = new URLSearchParams(location.search);

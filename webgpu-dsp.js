@@ -40,53 +40,71 @@
   const STATE_TRIAD_BONUS = GUITAR_STATES.map(s => (s.join(',') === '0,2,4' ? 0.40 : 0.0));
 
   /* =========================================================================
-     1. Fast Radix-2 FFT + Periodic Hann STFT + Sparse Exact Mel Filterbanks
+     1. Fast Half-Size Real-to-Complex Radix-2 FFT + Sparse Exact Mel/CQ Banks
      ========================================================================= */
   const _fftCache = new Map();
 
   function _getFftPlan(n) {
     let plan = _fftCache.get(n);
     if (plan) return plan;
-    const bits = Math.round(Math.log2(n));
-    const rev = new Uint32Array(n);
-    for (let i = 0; i < n; i++) {
+    const m = n >> 1;
+    const bits = Math.round(Math.log2(m));
+    const rev = new Uint32Array(m);
+    for (let i = 0; i < m; i++) {
       let x = i, r = 0;
       for (let b = 0; b < bits; b++) { r = (r << 1) | (x & 1); x >>>= 1; }
       rev[i] = r;
     }
-    const cos = new Float32Array(n >> 1);
-    const sin = new Float32Array(n >> 1);
-    for (let i = 0; i < (n >> 1); i++) {
-      const a = (-2.0 * Math.PI * i) / n;
-      cos[i] = Math.cos(a);
-      sin[i] = Math.sin(a);
+    const cosM = new Float32Array(m >> 1);
+    const sinM = new Float32Array(m >> 1);
+    for (let i = 0; i < (m >> 1); i++) {
+      const a = (-2.0 * Math.PI * i) / m;
+      cosM[i] = Math.cos(a);
+      sinM[i] = Math.sin(a);
+    }
+    const cosN = new Float32Array(m);
+    const sinN = new Float32Array(m);
+    for (let k = 0; k < m; k++) {
+      const a = (-2.0 * Math.PI * k) / n;
+      cosN[k] = Math.cos(a);
+      sinN[k] = Math.sin(a);
     }
     // Exact torch.hann_window(n, periodic=True) / librosa get_window('hann', n, fftbins=True)
     const hann = new Float32Array(n);
     for (let i = 0; i < n; i++) {
       hann[i] = 0.5 - 0.5 * Math.cos((2.0 * Math.PI * i) / n);
     }
-    plan = { n, rev, cos, sin, hann };
+    const re = new Float32Array(m);
+    const im = new Float32Array(m);
+    plan = { n, m, rev, cosM, sinM, cosN, sinN, hann, re, im };
     _fftCache.set(n, plan);
     return plan;
   }
 
-  function fftInPlace(re, im, plan) {
-    const { n, rev, cos, sin } = plan;
-    for (let i = 0; i < n; i++) {
+  /**
+   * Real-input FFT via half-size (N/2) complex radix-2 FFT: 2x faster, bit-accurate magnitude/power.
+   */
+  function rfftSpecInto(padded, off, plan, specOut, isPow1, invNorm) {
+    const { m, rev, cosM, sinM, cosN, sinN, hann, re, im } = plan;
+    for (let i = 0; i < m; i++) {
+      const j = i << 1;
+      re[i] = padded[off + j] * hann[j];
+      im[i] = padded[off + j + 1] * hann[j + 1];
+    }
+    for (let i = 0; i < m; i++) {
       const j = rev[i];
       if (j > i) {
         let t = re[i]; re[i] = re[j]; re[j] = t;
         t = im[i]; im[i] = im[j]; im[j] = t;
       }
     }
-    for (let size = 2; size <= n; size <<= 1) {
+    for (let size = 2; size <= m; size <<= 1) {
       const half = size >> 1;
-      const step = n / size;
-      for (let i = 0; i < n; i += size) {
+      const step = m / size;
+      for (let i = 0; i < m; i += size) {
         let k = 0;
         for (let j = 0; j < half; j++) {
-          const wr = cos[k], wi = sin[k];
+          const wr = cosM[k], wi = sinM[k];
           const a = i + j, b = a + half;
           const tr = wr * re[b] - wi * im[b];
           const ti = wr * im[b] + wi * re[b];
@@ -96,6 +114,36 @@
           im[a] += ti;
           k += step;
         }
+      }
+    }
+    const z0r = re[0], z0i = im[0];
+    if (isPow1) {
+      specOut[0] = Math.abs(z0r + z0i) * invNorm;
+      specOut[m] = Math.abs(z0r - z0i) * invNorm;
+      for (let k = 1; k < m; k++) {
+        const mk = m - k;
+        const zkr = re[k], zki = im[k], zmr = re[mk], zmi = -im[mk];
+        const er = 0.5 * (zkr + zmr), ei = 0.5 * (zki + zmi);
+        const or_ = 0.5 * (zki - zmi), oi = -0.5 * (zkr - zmr);
+        const wr = cosN[k], wi = sinN[k];
+        const xr = er + (wr * or_ - wi * oi);
+        const xi = ei + (wr * oi + wi * or_);
+        specOut[k] = Math.hypot(xr, xi) * invNorm;
+      }
+    } else {
+      const inv2 = invNorm * invNorm;
+      const d0 = z0r + z0i, dm = z0r - z0i;
+      specOut[0] = d0 * d0 * inv2;
+      specOut[m] = dm * dm * inv2;
+      for (let k = 1; k < m; k++) {
+        const mk = m - k;
+        const zkr = re[k], zki = im[k], zmr = re[mk], zmi = -im[mk];
+        const er = 0.5 * (zkr + zmr), ei = 0.5 * (zki + zmi);
+        const or_ = 0.5 * (zki - zmi), oi = -0.5 * (zkr - zmr);
+        const wr = cosN[k], wi = sinN[k];
+        const xr = er + (wr * or_ - wi * oi);
+        const xi = ei + (wr * oi + wi * or_);
+        specOut[k] = (xr * xr + xi * xi) * inv2;
       }
     }
   }
@@ -190,10 +238,7 @@
     if (T === 0) return { data: out, T: 0, nMels };
 
     const plan = _getFftPlan(nFft);
-    const { hann } = plan;
     const nBins = (nFft >> 1) + 1;
-    const re = new Float32Array(nFft);
-    const im = new Float32Array(nFft);
     const spec = new Float32Array(nBins);
 
     // Pre-unpack sparse filterbank bands into flat typed arrays for tight inner loop
@@ -218,22 +263,7 @@
     const isPow1 = Math.abs(power - 1.0) < 1e-4;
 
     for (let t = 0; t < T; t++) {
-      const off = t * hop;
-      for (let i = 0; i < nFft; i++) {
-        re[i] = padded[off + i] * hann[i];
-        im[i] = 0.0;
-      }
-      fftInPlace(re, im, plan);
-      if (isPow1) {
-        for (let b = 0; b < nBins; b++) {
-          spec[b] = Math.hypot(re[b], im[b]) * invNorm;
-        }
-      } else {
-        const inv2 = invNorm * invNorm;
-        for (let b = 0; b < nBins; b++) {
-          spec[b] = (re[b] * re[b] + im[b] * im[b]) * inv2;
-        }
-      }
+      rfftSpecInto(padded, t * hop, plan, spec, isPow1, invNorm);
       const rowOff = t * nMels;
       for (let m = 0; m < nMels; m++) {
         const s = starts[m], len = lens[m], wo = offsets[m];
@@ -278,6 +308,147 @@
       }
     }
     return { data: out, T };
+  }
+
+  /**
+   * Compute 3-channel Guitar WebGPU audio features matching `ml/guitar_v2_features.py`:
+   *   ch0: Fast Log-Mel (1024-pt, 128 mels)
+   *   ch1: 24-bin/oct Log-CQ (8192-pt, 128 bins)
+   *   ch2: Positive Harmonic Flux max(0, diff(ch1))
+   * Returns { ch0, ch1, ch2, T } each Float32Array(T * 128).
+   */
+  function computeGuitarAudioFeatures(mono44k, bankFastMel, bankCq) {
+    if (!mono44k || mono44k.length < HOP_LENGTH * 2) {
+      const z = new Float32Array(128);
+      return { ch0: z, ch1: z.slice(), ch2: z.slice(), T: 1 };
+    }
+    const y = peakNormalizeMono(mono44k, 0.95);
+    const mFast = computeMelFromBank(y, bankFastMel);
+    const mCq = computeMelFromBank(y, bankCq);
+    const T = Math.min(mFast.T, mCq.T);
+    const stride = T * 128;
+    const ch0 = mFast.data.length === stride ? mFast.data : mFast.data.subarray(0, stride);
+    const ch1 = mCq.data.length === stride ? mCq.data : mCq.data.subarray(0, stride);
+    const ch2 = new Float32Array(stride);
+    for (let t = 1; t < T; t++) {
+      const cur = t * 128, prev = (t - 1) * 128;
+      for (let f = 0; f < 128; f++) {
+        const d = ch1[cur + f] - ch1[prev + f];
+        ch2[cur + f] = d > 0.0 ? d : 0.0;
+      }
+    }
+    return { ch0, ch1, ch2, T };
+  }
+
+  /**
+   * Prepare windowed 22.05 kHz mono chunks matching Spotify Basic Pitch `window_audio_file` bit-for-bit.
+   */
+  function prepareBasicPitchWindows(mono44k, mono22kIn = null) {
+    const AUDIO_SR = 22050, WIN_LEN = 43844, FFT_HOP = 256, N_OLAP_FRAMES = 30;
+    const olapLen = N_OLAP_FRAMES * FFT_HOP; // 7680
+    const hopSize = WIN_LEN - olapLen;       // 36164
+    const base22 = mono22kIn || resampleMono(peakNormalizeMono(mono44k, 0.95), SAMPLE_RATE, AUDIO_SR);
+    const norm22 = peakNormalizeMono(base22, 0.95);
+    const origLen = norm22.length;
+    const frontPad = olapLen >> 1; // 3840
+    const padded = new Float32Array(frontPad + origLen);
+    padded.set(norm22, frontPad);
+    const nWin = Math.max(1, Math.ceil(padded.length / hopSize));
+    return { padded, origLen, nWin, winLen: WIN_LEN, hopSize, nOlapFrames: N_OLAP_FRAMES };
+  }
+
+  /**
+   * Build fixed sparse (88, 128) BasicPitch -> Guitar Log-CQ projection matrix matching `pitch_transcriber.py`.
+   */
+  let _bpProjCache = null;
+  function _getBpProjection() {
+    if (_bpProjCache) return _bpProjCache;
+    // Store sparse entries per target bin 0..127: [[mIdx, weight], ...]
+    const cols = Array.from({ length: 128 }, () => []);
+    const add = (mIdx, bin, w) => {
+      if (bin < 0 || bin >= 128) return;
+      const list = cols[bin];
+      for (const pair of list) {
+        if (pair[0] === mIdx) { pair[1] += w; return; }
+      }
+      list.push([mIdx, w]);
+    };
+    for (let mIdx = 0; mIdx < 88; mIdx++) {
+      const midi = 21 + mIdx;
+      if (midi >= 40 && midi <= 99) {
+        const b0 = 2 * (midi - 40);
+        add(mIdx, b0, 1.0);
+        add(mIdx, b0 + 1, 0.85);
+        if (b0 > 0) add(mIdx, b0 - 1, 0.25);
+      } else if (midi < 40) {
+        add(mIdx, 0, 0.35);
+        const bOct = 2 * ((midi + 12) - 40);
+        if (bOct >= 0 && bOct < 119) add(mIdx, bOct, 0.40);
+      } else {
+        const hb = Math.min(127, 120 + (midi - 100));
+        add(mIdx, hb, 1.0);
+      }
+    }
+    _bpProjCache = cols;
+    return cols;
+  }
+
+  /**
+   * Unwrap batched Basic Pitch ONNX outputs (`[nWin, 172, 88]` flat arrays) and project to `(T, 128)` note & onset maps.
+   */
+  function projectBasicPitchTo128(rawNoteFlat, rawOnsetFlat, nWin, origLen22k, targetFrames, nOlapFrames = 30) {
+    const bpNote128 = new Float32Array(targetFrames * 128);
+    const bpOnset128 = new Float32Array(targetFrames * 128);
+    if (targetFrames <= 0 || nWin <= 0) return { bpNote128, bpOnset128 };
+
+    const halfOlap = nOlapFrames >> 1; // 15
+    const keepPerWin = 172 - 2 * halfOlap; // 142
+    const maxFrames = nWin * keepPerWin;
+    const tBp = Math.min(maxFrames, Math.floor(origLen22k * (86.0 / 22050.0)));
+    if (tBp < 2) return { bpNote128, bpOnset128 };
+
+    // Unwrap trimmed valid frames into contiguous (tBp, 88)
+    const noteU = new Float32Array(tBp * 88);
+    const onsetU = new Float32Array(tBp * 88);
+    let dstF = 0;
+    for (let w = 0; w < nWin && dstF < tBp; w++) {
+      const srcBase = (w * 172 + halfOlap) * 88;
+      const take = Math.min(keepPerWin, tBp - dstF);
+      noteU.set(rawNoteFlat.subarray(srcBase, srcBase + take * 88), dstF * 88);
+      onsetU.set(rawOnsetFlat.subarray(srcBase, srcBase + take * 88), dstF * 88);
+      dstF += take;
+    }
+
+    const cols = _getBpProjection();
+    const nRow = new Float32Array(88);
+    const oRow = new Float32Array(88);
+    const denom = Math.max(1, targetFrames - 1);
+
+    for (let t = 0; t < targetFrames; t++) {
+      const idxF = (t / denom) * (tBp - 1);
+      const lo = Math.min(tBp - 1, Math.floor(idxF));
+      const hi = Math.min(tBp - 1, lo + 1);
+      const frac = idxF - lo;
+      const w0 = 1.0 - frac;
+      const loOff = lo * 88, hiOff = hi * 88;
+      for (let m = 0; m < 88; m++) {
+        nRow[m] = w0 * noteU[loOff + m] + frac * noteU[hiOff + m];
+        oRow[m] = w0 * onsetU[loOff + m] + frac * onsetU[hiOff + m];
+      }
+      const rowOff = t * 128;
+      for (let b = 0; b < 128; b++) {
+        const pairs = cols[b];
+        let accN = 0.0, accO = 0.0;
+        for (let k = 0; k < pairs.length; k++) {
+          const mi = pairs[k][0], wt = pairs[k][1];
+          accN += nRow[mi] * wt;
+          accO += oRow[mi] * wt;
+        }
+        bpNote128[rowOff + b] = accN > 1.0 ? 1.0 : accN < 0.0 ? 0.0 : accN;
+        bpOnset128[rowOff + b] = accO > 1.0 ? 1.0 : accO < 0.0 ? 0.0 : accO;
+      }
+    }
+    return { bpNote128, bpOnset128 };
   }
 
   /* =========================================================================
@@ -1365,6 +1536,472 @@
   }
 
   /* =========================================================================
+     5b. Neural Guitar V9/WebGPU_V1 Decoder (Viterbi + CQ Riff-Lock + Ergonomics + HOPO/TAP)
+     ========================================================================= */
+  function _extractGuitarPitchAndChroma(ch1Cq, bpNote128, T, itemTimes) {
+    if ((!ch1Cq && !bpNote128) || T < 4 || !itemTimes.length) return null;
+    const N = itemTimes.length;
+    const spec60 = Array.from({ length: N }, () => new Float32Array(60));
+    const chroma = Array.from({ length: N }, () => new Float32Array(12));
+    const simPrev = new Float32Array(N);
+    const chSimPrev = new Float32Array(N);
+    const notePitch = new Float32Array(N).fill(NaN);
+    const noteConf = new Float32Array(N);
+
+    for (let i = 0; i < N; i++) {
+      const t0 = itemTimes[i];
+      const tNxt = i + 1 < N ? itemTimes[i + 1] : t0 + 0.25;
+      const wStart = t0 + 0.012;
+      const wEnd = Math.max(wStart + 0.015, Math.min(tNxt - 0.015, t0 + 0.12));
+      const f0 = Math.min(T - 1, Math.max(0, Math.round(wStart * FPS)));
+      const f1 = Math.min(T, Math.max(f0 + 1, Math.round(wEnd * FPS)));
+      const cnt = Math.max(1, f1 - f0);
+
+      // 1. Acoustic 60-semitone & 12-bin chroma profile from Log-CQ (or BasicPitch if CQ absent)
+      const s60 = spec60[i];
+      let norm2 = 0.0;
+      if (ch1Cq) {
+        for (let st = 0; st < 60; st++) {
+          let sum = 0.0;
+          for (let f = f0; f < f1; f++) {
+            const row = f * 128 + st * 2;
+            const v = 0.5 * (Math.exp(Math.max(-13.8, Math.min(6.0, ch1Cq[row]))) + Math.exp(Math.max(-13.8, Math.min(6.0, ch1Cq[row + 1]))));
+            sum += Math.sqrt(Math.max(0.0, v));
+          }
+          const m = sum / cnt;
+          s60[st] = m;
+          norm2 += m * m;
+        }
+      }
+      const invS = 1.0 / (Math.sqrt(norm2) + 1e-6);
+      for (let st = 0; st < 60; st++) s60[st] *= invS;
+
+      const ch = chroma[i];
+      let cNorm2 = 0.0;
+      for (let pc = 0; pc < 12; pc++) {
+        const v = s60[pc] + s60[pc + 12] + s60[pc + 24] + s60[pc + 36];
+        ch[pc] = v;
+        cNorm2 += v * v;
+      }
+      const invC = 1.0 / (Math.sqrt(cNorm2) + 1e-6);
+      for (let pc = 0; pc < 12; pc++) ch[pc] *= invC;
+
+      if (i > 0) {
+        let ds = 0.0, dc = 0.0;
+        for (let st = 0; st < 60; st++) ds += s60[st] * spec60[i - 1][st];
+        for (let pc = 0; pc < 12; pc++) dc += ch[pc] * chroma[i - 1][pc];
+        simPrev[i] = ds;
+        chSimPrev[i] = dc;
+      }
+
+      // 2. Polyphonic melodic pitch root from Basic Pitch note map (bins 0..119 = 2 bins/semitone, E2..D#7)
+      //    Guitar melodic range E2..E6 = semitones 0..48 (bins 0..96); fallback to harmonic-weighted CQ peak
+      if (bpNote128) {
+        let bestSt = -1, bestVal = 0.0, sumTop = 0.0, wtSt = 0.0;
+        for (let st = 0; st < 52; st++) {
+          let acc = 0.0;
+          for (let f = f0; f < f1; f++) {
+            const row = f * 128 + st * 2;
+            acc += Math.max(bpNote128[row], bpNote128[row + 1]);
+          }
+          const avg = acc / cnt;
+          if (avg > bestVal) { bestVal = avg; bestSt = st; }
+        }
+        if (bestVal >= 0.16 && bestSt >= 0) {
+          // Compute prominence-weighted pitch centroid around active notes >= 0.55*bestVal (keeps chords stable!)
+          const thr = Math.max(0.14, bestVal * 0.55);
+          for (let st = 0; st < 52; st++) {
+            let acc = 0.0;
+            for (let f = f0; f < f1; f++) {
+              const row = f * 128 + st * 2;
+              acc += Math.max(bpNote128[row], bpNote128[row + 1]);
+            }
+            const avg = acc / cnt;
+            if (avg >= thr) { wtSt += avg * st; sumTop += avg; }
+          }
+          notePitch[i] = sumTop > 1e-6 ? wtSt / sumTop : bestSt;
+          noteConf[i] = Math.min(1.0, bestVal * 1.6);
+        }
+      }
+      if (Number.isNaN(notePitch[i]) && ch1Cq) {
+        // Harmonic Product Sum over 60 semitones (fundamental + octave + 5th harmonic)
+        let bestSt = 0, bestH = -1.0, meanH = 0.0;
+        for (let st = 0; st < 36; st++) {
+          const h = s60[st] + 0.65 * (st + 12 < 60 ? s60[st + 12] : 0) + 0.35 * (st + 19 < 60 ? s60[st + 19] : 0);
+          meanH += h;
+          if (h > bestH) { bestH = h; bestSt = st; }
+        }
+        meanH /= 36.0;
+        if (bestH > meanH * 1.45) {
+          notePitch[i] = bestSt;
+          noteConf[i] = Math.min(0.75, (bestH / Math.max(1e-6, meanH) - 1.3) * 0.5);
+        }
+      }
+    }
+
+    // Song-wide pitch range (10th..90th percentile) for ergonomic 5-fret mapping
+    const validP = [];
+    for (let i = 0; i < N; i++) if (Number.isFinite(notePitch[i]) && noteConf[i] >= 0.25) validP.push(notePitch[i]);
+    let pLo = 0.0, pSpan = 12.0;
+    if (validP.length >= 4) {
+      pLo = _percentile(validP, 10);
+      const pHi = _percentile(validP, 90);
+      pSpan = Math.max(7.0, pHi - pLo);
+    }
+    return { spec60, chroma, simPrev, chSimPrev, notePitch, noteConf, pLo, pSpan };
+  }
+
+  function _viterbiGuitar(emissions, logD7, itemTimes, isChordSeq, specFeats, extraAnchor) {
+    const N = emissions.length;
+    const S = GUITAR_STATES.length;
+    const dp = Array.from({ length: N }, () => new Float32Array(S));
+    const back = Array.from({ length: N }, () => new Int32Array(S));
+    for (let s = 0; s < S; s++) dp[0][s] = emissions[0][s] + (extraAnchor ? extraAnchor[0][s] : 0.0);
+
+    const simPrev = specFeats ? specFeats.simPrev : null;
+    const chSimPrev = specFeats ? specFeats.chSimPrev : null;
+    const notePitch = specFeats ? specFeats.notePitch : null;
+    const noteConf = specFeats ? specFeats.noteConf : null;
+
+    for (let i = 1; i < N; i++) {
+      const dt = Math.max(0.02, itemTimes[i] - itemTimes[i - 1]);
+      const hasBothP = notePitch && Number.isFinite(notePitch[i]) && Number.isFinite(notePitch[i - 1]) && noteConf[i] >= 0.25 && noteConf[i - 1] >= 0.25;
+      const dpSemi = hasBothP ? (notePitch[i] - notePitch[i - 1]) : 0.0;
+      const pitchMoved = hasBothP && Math.abs(dpSemi) >= 1.4;
+      // Only lock repetition when pitch did NOT move AND 8192-pt CQ is genuinely identical (>=0.945)
+      const strongRep = !pitchMoved && simPrev && chSimPrev && simPrev[i] >= 0.945 && chSimPrev[i] >= 0.94;
+      const rep = strongRep ? Math.max(0.0, Math.min(1.0, (simPrev[i] - 0.93) / 0.06)) : 0.0;
+      const sameChKind = isChordSeq[i] === isChordSeq[i - 1];
+      const wPitchDir = hasBothP ? 0.72 * Math.min(noteConf[i], noteConf[i - 1]) : 0.0;
+
+      for (let sc = 0; sc < S; sc++) {
+        let bestV = -1e18, bestP = 0;
+        const cCur = STATE_CENTROIDS[sc];
+        const chCur = !STATE_IS_SINGLE[sc];
+        const lowCur = GUITAR_STATES[sc][0];
+        for (let sp = 0; sp < S; sp++) {
+          const dc = cCur - STATE_CENTROIDS[sp];
+          const absJ = Math.abs(dc);
+          const dIdx = Math.max(-3, Math.min(3, Math.round(dc))) + 3;
+          let tr = 1.25 * logD7[i][dIdx];
+
+          if (strongRep) {
+            if (sameChKind) {
+              if (sc === sp) tr += 1.6 * rep;
+              tr -= 0.55 * rep * absJ;
+            } else if (GUITAR_STATES[sp][0] === lowCur && (chCur !== !STATE_IS_SINGLE[sp])) {
+              tr += 1.2 * rep;
+            }
+          } else if (hasBothP) {
+            if (Math.abs(dpSemi) <= 0.45 && sameChKind) {
+              if (sc === sp) tr += 0.50 * wPitchDir;
+            } else if (dpSemi >= 1.4) {
+              if (dc >= 0.35) tr += wPitchDir + (dpSemi >= 4.0 && dc >= 1.5 ? 0.30 * wPitchDir : 0.0);
+              else if (dc <= -0.35) tr -= 1.15 * wPitchDir;
+              else if (!(STATE_CENTROIDS[sp] >= 3.5 && sc === sp)) tr -= 0.65 * wPitchDir;
+            } else if (dpSemi <= -1.4) {
+              if (dc <= -0.35) tr += wPitchDir + (dpSemi <= -4.0 && dc <= -1.5 ? 0.30 * wPitchDir : 0.0);
+              else if (dc >= 0.35) tr -= 1.15 * wPitchDir;
+              else if (!(STATE_CENTROIDS[sp] <= 0.5 && sc === sp)) tr -= 0.65 * wPitchDir;
+            }
+          }
+          if (dt < 0.14 && absJ > 2.0) tr -= 2.2 * (absJ - 2.0);
+          else if (dt < 0.25 && absJ > 3.0) tr -= 1.0 * (absJ - 3.0);
+          if (dt < 0.24 && chCur && !STATE_IS_SINGLE[sp] && absJ > 1.5) tr -= 1.2 * (absJ - 1.5);
+
+          const v = dp[i - 1][sp] + tr;
+          if (v > bestV) { bestV = v; bestP = sp; }
+        }
+        dp[i][sc] = bestV + emissions[i][sc] + (extraAnchor ? extraAnchor[i][sc] : 0.0);
+        back[i][sc] = bestP;
+      }
+    }
+    const seq = new Int32Array(N);
+    let bestLast = 0;
+    for (let s = 1; s < S; s++) if (dp[N - 1][s] > dp[N - 1][bestLast]) bestLast = s;
+    seq[N - 1] = bestLast;
+    for (let i = N - 2; i >= 0; i--) seq[i] = back[i + 1][seq[i + 1]];
+    return seq;
+  }
+
+  function _closestPowerChord(rootFret, targetCenter) {
+    const f = Math.max(0, Math.min(4, rootFret | 0));
+    if (f <= 0) return [0, 2];
+    if (f === 1) return [1, 3];
+    if (f === 2) return (targetCenter !== null && targetCenter < 2.0) ? [0, 2] : [2, 4];
+    if (f === 3) return [1, 3];
+    return [2, 4];
+  }
+
+  function decodeGuitarV9Probs(
+    probs29,
+    T,
+    toTick,
+    toSec,
+    {
+      ch1Cq = null,
+      bpNote128 = null,
+      duration = null,
+      sensitivity = 2,
+      res = RES,
+      downbeatTick = 0,
+      onsetTh = 0.48,
+      sustainTh = 0.48,
+      stride = 29,
+    } = {}
+  ) {
+    if (T < 3) return [];
+    const sens = Math.max(0, Math.min(3, sensitivity | 0));
+    const th = Math.min(0.85, Math.max(0.25, onsetTh + [0.09, 0.04, 0.0, -0.06][sens]));
+    const minGap = sens >= 2 ? 4 : 6;
+
+    const onCol = new Float32Array(T);
+    for (let t = 0; t < T; t++) onCol[t] = probs29[t * stride];
+    let times = pickPeaks(onCol, th, minGap, { fps: FPS });
+    if (duration) times = times.filter(t => t < duration - 0.05);
+    if (!times.length) return [];
+
+    const qts = computeQuantizedTicks(times, toTick, toSec, { res, antiDriftSec: 0.036, allow64th: true });
+    const byTick = new Map();
+    for (let i = 0; i < times.length; i++) {
+      const f = Math.min(T - 1, Math.max(0, Math.round(times[i] * FPS)));
+      const str = probs29[f * stride];
+      const prev = byTick.get(qts[i]);
+      if (!prev || str > prev[1]) byTick.set(qts[i], [times[i], str]);
+    }
+    const items = [...byTick.keys()].sort((a, b) => a - b).map(tk => [tk, byTick.get(tk)[0]]);
+    const N = items.length;
+    if (!N) return [];
+
+    const itemTimes = items.map(it => it[1]);
+    const specFeats = _extractGuitarPitchAndChroma(ch1Cq, bpNote128, T, itemTimes);
+
+    const S = GUITAR_STATES.length;
+    const eps = 1e-4;
+    const priorD7 = [0.04, 0.08, 0.16, 0.44, 0.16, 0.08, 0.04];
+    const logPriorD7 = priorD7.map(v => Math.log(v));
+    const emissions = Array.from({ length: N }, () => new Float32Array(S));
+    const logD7 = Array.from({ length: N }, () => new Float32Array(7));
+    const frames = new Int32Array(N);
+    const isChordSeq = new Uint8Array(N);
+    const isTriadSeq = new Uint8Array(N);
+
+    for (let i = 0; i < N; i++) {
+      const f = Math.min(T - 1, Math.max(0, Math.round(itemTimes[i] * FPS)));
+      frames[i] = f;
+      const fLo = Math.max(0, f - 1), fHi = Math.min(T - 1, f + 1);
+      const blend = (off, len) => {
+        const arr = new Float32Array(len);
+        let sum = 0.0;
+        for (let k = 0; k < len; k++) {
+          const v = Math.max(eps, 0.6 * probs29[f * stride + off + k] + 0.2 * probs29[fLo * stride + off + k] + 0.2 * probs29[fHi * stride + off + k]);
+          arr[k] = v; sum += v;
+        }
+        for (let k = 0; k < len; k++) arr[k] /= sum;
+        return arr;
+      };
+      const pCt = blend(2, 3), pS15 = blend(5, 15), pD7 = blend(20, 7);
+      // Light prior unbiasing on delta7 so Viterbi never collapses to repeating the center fret
+      let mxD = -1e9;
+      for (let k = 0; k < 7; k++) {
+        const v = Math.log(pD7[k]) - 0.18 * logPriorD7[k];
+        logD7[i][k] = v;
+        if (v > mxD) mxD = v;
+      }
+      let sumE = 0.0;
+      for (let k = 0; k < 7; k++) sumE += Math.exp(logD7[i][k] - mxD);
+      const lse = mxD + Math.log(sumE);
+      for (let k = 0; k < 7; k++) logD7[i][k] -= lse;
+
+      const dtPrev = i > 0 ? itemTimes[i] - itemTimes[i - 1] : 1.0;
+      const dtNext = i + 1 < N ? itemTimes[i + 1] - itemTimes[i] : 1.0;
+      const pSingle = pCt[0], pAnyChord = pCt[1] + pCt[2];
+
+      let allowChord;
+      if (dtPrev < 0.145 && dtNext < 0.145) {
+        const sameStrum = specFeats && specFeats.simPrev[i] >= 0.92;
+        allowChord = (pAnyChord >= 0.78) && !!sameStrum;
+      } else {
+        allowChord = pAnyChord > Math.max(pSingle, 0.48);
+      }
+      const isChord = allowChord ? 1 : 0;
+      const isTriad = (isChord && pCt[2] >= 0.55 && dtPrev >= 0.28 && dtNext >= 0.25) ? 1 : 0;
+      isChordSeq[i] = isChord;
+      isTriadSeq[i] = isTriad;
+
+      // Melodic pitch anchor from BasicPitch / CQ (maps song pitch register smoothly across G..O!)
+      let targetFret = null, anchorW = 0.0;
+      if (specFeats && Number.isFinite(specFeats.notePitch[i]) && specFeats.noteConf[i] >= 0.25) {
+        const normV = Math.max(0.0, Math.min(1.0, (specFeats.notePitch[i] - specFeats.pLo) / specFeats.pSpan));
+        targetFret = normV * 3.5 + 0.25;
+        anchorW = 0.34 * specFeats.noteConf[i];
+      }
+
+      for (let s = 0; s < S; s++) {
+        let sc = Math.log(pS15[s]);
+        if (targetFret !== null) sc -= anchorW * Math.abs(STATE_CENTROIDS[s] - targetFret);
+        if (!isChord) {
+          if (!STATE_IS_SINGLE[s]) sc = -1e4;
+        } else if (!isTriad) {
+          if (!STATE_IS_TWO[s]) sc = -1e4;
+          else sc += STATE_POWER_BONUS[s] * 0.55;
+        } else {
+          if (STATE_IS_SINGLE[s]) sc = -1e4;
+          else sc += STATE_POWER_BONUS[s] * 0.55 + STATE_TRIAD_BONUS[s] * 0.5;
+        }
+        emissions[i][s] = sc;
+      }
+    }
+
+    // Pass 1: Exact 15-state Viterbi DP (with BasicPitch pitch contour + delta7 transitions)
+    let seq = _viterbiGuitar(emissions, logD7, itemTimes, isChordSeq, specFeats, null);
+
+    // Pass 2: Song-Wide 4-Beat Bar Riff-Lock (locks repeated verses/choruses to same riff!)
+    if (specFeats && N >= 8) {
+      const barTicks = 4 * res;
+      const bars = new Map();
+      for (let i = 0; i < N; i++) {
+        const bIdx = Math.floor((items[i][0] - downbeatTick) / barTicks);
+        if (!bars.has(bIdx)) bars.set(bIdx, []);
+        bars.get(bIdx).push(i);
+      }
+      const barChroma = new Map();
+      for (const [bIdx, idxs] of bars.entries()) {
+        if (idxs.length < 4) continue;
+        const v = new Float32Array(12);
+        for (const ix of idxs) for (let p = 0; p < 12; p++) v[p] += specFeats.chroma[ix][p];
+        let n2 = 0.0;
+        for (let p = 0; p < 12; p++) n2 += v[p] * v[p];
+        const inv = 1.0 / (Math.sqrt(n2) + 1e-6);
+        for (let p = 0; p < 12; p++) v[p] *= inv;
+        barChroma.set(bIdx, v);
+      }
+      const validBars = [...barChroma.keys()].sort((a, b) => a - b);
+      if (validBars.length >= 2) {
+        const anchor = Array.from({ length: N }, () => new Float32Array(S));
+        let matchedAny = false;
+        for (let pb = 1; pb < validBars.length; pb++) {
+          const bIdx = validBars[pb];
+          const idxsB = bars.get(bIdx);
+          const vecB = barChroma.get(bIdx);
+          let bestA = null, bestSim = 0.92;
+          for (let pa = 0; pa < pb; pa++) {
+            const aIdx = validBars[pa];
+            const idxsA = bars.get(aIdx);
+            if (Math.abs(idxsA.length - idxsB.length) > Math.max(1, Math.round(0.15 * Math.max(idxsA.length, idxsB.length)))) continue;
+            const vecA = barChroma.get(aIdx);
+            let sim = 0.0;
+            for (let p = 0; p < 12; p++) sim += vecA[p] * vecB[p];
+            if (sim >= bestSim) { bestSim = sim; bestA = aIdx; }
+          }
+          if (bestA === null) continue;
+          const relA = bars.get(bestA).map(ia => [((items[ia][0] - downbeatTick) % barTicks + barTicks) % barTicks, ia]);
+          for (const ib of idxsB) {
+            const tb = ((items[ib][0] - downbeatTick) % barTicks + barTicks) % barTicks;
+            let bestIa = -1, bestDt = 25;
+            for (const [ta, ia] of relA) {
+              const dt = Math.abs(tb - ta);
+              if (dt < bestDt) { bestDt = dt; bestIa = ia; }
+            }
+            if (bestIa < 0) continue;
+            const stA = seq[bestIa];
+            if ((isChordSeq[ib] === 1) !== !STATE_IS_SINGLE[stA]) continue;
+            if (!isTriadSeq[ib] && GUITAR_STATES[stA].length >= 3) continue;
+            anchor[ib][stA] += 1.1;
+            matchedAny = true;
+          }
+        }
+        if (matchedAny) {
+          seq = _viterbiGuitar(emissions, logD7, itemTimes, isChordSeq, specFeats, anchor);
+        }
+      }
+    }
+
+    // Smooth sustain curve (3-frame moving average with hysteresis)
+    const sustCurve = new Float32Array(T);
+    for (let t = 0; t < T; t++) {
+      const a = probs29[Math.max(0, t - 1) * stride + 1];
+      const b = probs29[t * stride + 1];
+      const c = probs29[Math.min(T - 1, t + 1) * stride + 1];
+      sustCurve[t] = (a + b + c) / 3.0;
+    }
+    const offTh = Math.max(0.25, sustainTh - 0.10);
+    const minSusTicks = Math.round(res * 0.5);
+    const gapMargin = Math.max(12, Math.round(res / 8));
+
+    const notes = [];
+    for (let i = 0; i < N; i++) {
+      const tk = items[i][0], tSec = items[i][1];
+      let lanes = GUITAR_STATES[seq[i]].slice();
+      const f0 = frames[i];
+      const nxtT = i + 1 < N ? itemTimes[i + 1] : tSec + 2.0;
+      const maxF = Math.min(T, Math.round((nxtT - 0.04) * FPS));
+      let sustEndF = f0;
+      if (maxF > f0 + 12) {
+        let lowStreak = 0, activeCnt = 0;
+        for (let fi = f0 + 4; fi < maxF; fi++) {
+          const v = sustCurve[fi];
+          if (v >= sustainTh) activeCnt++;
+          if (v >= offTh) { sustEndF = fi; lowStreak = 0; }
+          else { lowStreak++; if (fi > f0 + 6 && lowStreak >= 2) break; }
+        }
+        if (activeCnt < 2) sustEndF = f0;
+      }
+      const nxtTk = i + 1 < N ? items[i + 1][0] : tk + 4 * res;
+      const gap = nxtTk - tk;
+      let noteLen = 0;
+      if (sustEndF > f0 + 10 && gap >= res) {
+        const rawLen = Math.max(0.0, toTick(sustEndF / FPS) - tk);
+        const qStep = res / 4.0;
+        const qLen = Math.floor(Math.min(rawLen, gap - gapMargin) / qStep) * qStep;
+        if (qLen >= minSusTicks) noteLen = Math.round(qLen);
+      }
+
+      // Ergonomic chord guard (prevents impossible rapid chord leaps G+Y <-> Y+O)
+      if (lanes.length >= 2) {
+        const dtPrev = i > 0 ? tSec - itemTimes[i - 1] : 1.0;
+        const dtNext = i + 1 < N ? itemTimes[i + 1] - tSec : 1.0;
+        const prevL = i > 0 ? notes[i - 1].lanes : [];
+        if (lanes.length >= 3 && (dtPrev < 0.26 || dtNext < 0.22) && lanes.join(',') !== prevL.join(',')) {
+          lanes = _closestPowerChord(lanes[0], lanes.reduce((a, b) => a + b, 0) / lanes.length);
+        }
+        const key = lanes.join(',');
+        const legalFast = key === '0,2' || key === '1,3' || key === '2,4';
+        if (lanes.length === 2 && !legalFast && (dtPrev < 0.24 || dtNext < 0.22 || (lanes[1] - lanes[0]) >= 3 || key === '1,2' || key === '2,3')) {
+          lanes = _closestPowerChord(lanes[0], 0.5 * (lanes[0] + lanes[1]));
+        }
+        if (prevL.length >= 2 && key !== prevL.join(',') && dtPrev < 0.17) {
+          const cPrev = prevL.reduce((a, b) => a + b, 0) / prevL.length;
+          const cCur = lanes.reduce((a, b) => a + b, 0) / lanes.length;
+          if (Math.abs(cCur - cPrev) >= 1.9) lanes = [1, 3];
+          else if (dtPrev < 0.105) lanes = [lanes[0]];
+        }
+      }
+
+      // Neural HOPO / Tap flags (cols 27 & 28) — Clone Hero safe (never flip natural <=65-tick HOPOs!)
+      let tap = false, hopo = false;
+      if (stride >= 29 && i > 0 && lanes.length === 1 && notes[i - 1].lanes.length === 1 && lanes[0] !== notes[i - 1].lanes[0]) {
+        const tickGap = tk - notes[i - 1].tick;
+        const prevLen = notes[i - 1].len || 0;
+        if (tickGap >= Math.round(0.08 * res) && prevLen <= (tickGap >> 1)) {
+          const fLo = Math.max(0, f0 - 1), fHi = Math.min(T - 1, f0 + 1);
+          const pHopo = Math.max(probs29[fLo * stride + 27], probs29[f0 * stride + 27], probs29[fHi * stride + 27]);
+          const pTap = Math.max(probs29[fLo * stride + 28], probs29[f0 * stride + 28], probs29[fHi * stride + 28]);
+          if (pTap >= 0.52 && tickGap <= Math.round(0.45 * res)) {
+            tap = true;
+          } else if (pHopo >= 0.55 && tickGap > Math.round(res * 0.34) && tickGap <= Math.round(res * 0.58)) {
+            // Only emit N 5 0 beyond Clone Hero's native 65-tick HOPO threshold so natural HOPOs stay HOPOs!
+            hopo = true;
+          }
+        }
+      }
+
+      notes.push({ tick: tk, t: tSec, lanes, len: noteLen, hopo, tap });
+    }
+    return notes;
+  }
+
+  /* =========================================================================
      6. Musical C3 EMHX Down-Charter (matching tuned ml/emhx_downcharter.py)
      ========================================================================= */
   function _beatImp(tick, dbTick, res) {
@@ -1501,7 +2138,9 @@
         if (merged.length && merged[merged.length - 1].tick === n.tick) {
           merged[merged.length - 1].lanes = [...new Set([...merged[merged.length - 1].lanes, ...n.lanes])].sort((a, b) => a - b);
           merged[merged.length - 1].len = Math.max(merged[merged.length - 1].len || 0, n.len || 0);
-        } else merged.push({ tick: n.tick | 0, lanes: n.lanes.slice(), len: n.len | 0 });
+          if (n.tap) merged[merged.length - 1].tap = true;
+          if (n.hopo) merged[merged.length - 1].hopo = true;
+        } else merged.push({ tick: n.tick | 0, lanes: n.lanes.slice(), len: n.len | 0, hopo: !!n.hopo, tap: !!n.tap });
       }
       const minSus = Math.round(res * (bpm >= 100 ? 0.75 : 0.50));
       const gap = Math.max(12, Math.round(res / 8));
@@ -1517,7 +2156,7 @@
       return merged;
     };
 
-    const exp = clean(expertNotes.map(n => ({ tick: n.tick, lanes: _fixFiveFret(n.lanes, 'expert'), len: n.len || 0 })));
+    const exp = clean(expertNotes.map(n => ({ tick: n.tick, lanes: _fixFiveFret(n.lanes, 'expert'), len: n.len || 0, hopo: !!n.hopo, tap: !!n.tap })));
     const bpmScale = Math.max(0.92, Math.min(1.18, bpm / 120.0));
 
     const buildDiff = (src, diff, minGapB, denseCap) => {
@@ -1547,7 +2186,7 @@
         }
         if (out.length && tk - out[out.length - 1].tick <= denseGap) denseRun++;
         else denseRun = 1;
-        out.push({ tick: tk, lanes, len: n.len });
+        out.push({ tick: tk, lanes, len: n.len, hopo: false, tap: diff === 'hard' && lanes.length === 1 && !!n.tap });
       }
       return clean(out);
     };
@@ -1595,6 +2234,8 @@
     const lines = [];
     for (const n of notes) {
       for (const ln of n.lanes) lines.push(`  ${n.tick} = N ${ln} ${n.len || 0}`);
+      if (n.tap && n.lanes.length === 1) lines.push(`  ${n.tick} = N 6 0`);
+      else if (n.hopo && n.lanes.length === 1) lines.push(`  ${n.tick} = N 5 0`);
     }
     return `[${sectionName}]\r\n{\r\n${lines.join('\r\n')}\r\n}\r\n`;
   }
@@ -1720,10 +2361,11 @@
   const api = {
     FPS, SAMPLE_RATE, HOP_LENGTH, RES, NUM_CLASSES, DRUM_CLASSES, CLASS_TO_CH, MIN_GAP_FRAMES,
     resampleMono, peakNormalizeMono, computeMelFromBank, computeBassV1Features,
+    computeGuitarAudioFeatures, prepareBasicPitchWindows, projectBasicPitchTo128,
     decodeBeatThisLogits, buildClockFromBeats,
     prepareRefinerCandidates, buildRefinerContext, spliceRefinedProbs,
     pickPeaks, probsToDrumHits, computeQuantizedTicks, quantizeDrumHits,
-    decodeBassV1Probs,
+    decodeBassV1Probs, decodeGuitarV9Probs,
     downchartProDrumsEMHX, downchartFiveFretEMHX,
     formatDrumsChartSection, formatFiveFretChartSection, replaceOrAppendChartSection,
     estimateDiffTier, buildFullChartText, buildMidiDrumTrackEvents, buildMidiFiveFretTrackEvents,
