@@ -1004,13 +1004,14 @@ async function createFromAudio() {
   try {
     const useServerAi = !!(aiInfo && aiInfo.ready && (!$('#acUseAi') || $('#acUseAi').checked));
     const useWebGpu = !!(!useServerAi && webgpuInfo && webgpuInfo.ready && window.CHB_WEBGPU && (!$('#acUseAi') || $('#acUseAi').checked));
+    const sensVal = $('#acSens') ? $('#acSens').value : '2';
     let r;
     if (useServerAi) {
       const fd = new FormData();
       fd.append('file', acFile, acFile.name);
       fd.append('name', name);
       fd.append('artist', artist);
-      fd.append('sensitivity', '2');
+      fd.append('sensitivity', sensVal);
       fd.append('drums', $('#acDrums').checked ? 'true' : 'false');
       fd.append('guitar', 'true');
       fd.append('bass', (!$('#acBass') || $('#acBass').checked) ? 'true' : 'false');
@@ -1043,7 +1044,7 @@ async function createFromAudio() {
         artist,
         drums: $('#acDrums').checked,
         bass: !$('#acBass') || $('#acBass').checked,
-        sensitivity: 2,
+        sensitivity: Number(sensVal),
         bpmOverride: $('#acBpm')?.value.trim() || null,
       }, (text, f) => {
         $('#acProgText').textContent = text;
@@ -1068,7 +1069,7 @@ async function createFromAudio() {
       };
     } else {
       r = await AutoChart.create(acFile, {
-        name, artist, sensitivity: 2, drums: $('#acDrums').checked,
+        name, artist, sensitivity: Number(sensVal), drums: $('#acDrums').checked,
         onProgress: (text, f) => { $('#acProgText').textContent = text; $('#acProgBar').style.width = (f * 100).toFixed(0) + '%'; },
       });
     }
@@ -1741,6 +1742,15 @@ $('#drop').addEventListener('dragover', e => { e.preventDefault(); $('#drop').cl
 $('#drop').addEventListener('dragleave', () => $('#drop').classList.remove('over'));
 $('#drop').addEventListener('drop', e => { e.preventDefault(); $('#drop').classList.remove('over'); pickAudio(e.dataTransfer.files[0]); });
 $('#acGo').onclick = createFromAudio;
+if ($('#acSens')) {
+  const savedSens = store.get('ac-sens', '2');
+  if (['1', '2', '3'].includes(savedSens)) $('#acSens').value = savedSens;
+  $('#acSens').disabled = !$('#acDrums').checked;
+  $('#acSens').addEventListener('change', e => store.set('ac-sens', e.target.value));
+}
+$('#acDrums')?.addEventListener('change', () => {
+  if ($('#acSens')) $('#acSens').disabled = !$('#acDrums').checked;
+});
 $('#acImage').onchange = e => { $('#acImageName').textContent = e.target.files[0] ? e.target.files[0].name : tr('ac_img'); };
 $('#acPreview').onclick = previewCreated;
 $('#acDl').onclick = saveCreated;

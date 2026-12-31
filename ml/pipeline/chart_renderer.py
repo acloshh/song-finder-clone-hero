@@ -615,6 +615,7 @@ def process_audio_to_sng(
                     say(st, min(85, mapped), msg)
 
                 f3_use_native_beats = bool(use_f3_only and bpm_override is None)
+                f3_style = ({1: "safe", 2: "standard", 3: "wild"}.get(int(sensitivity), "standard") if use_f3_only else "standard")
                 f3_result = run_fretformer_v3(
                     stereo,
                     sr=SAMPLE_RATE,
@@ -624,7 +625,7 @@ def process_audio_to_sng(
                     bpm=None if f3_use_native_beats else bpm,
                     resolution=RES,
                     difficulty="expert",
-                    style="standard",
+                    style=f3_style,
                     device="auto",
                     title=name,
                     artist=artist,

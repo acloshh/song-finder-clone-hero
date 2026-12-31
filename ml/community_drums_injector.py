@@ -982,6 +982,7 @@ def inject_pro_drums_into_song_dir(
             f3_insts = ["drums"] + (["bass"] if need_new_bass else [])
             f3_audio = mix_stereo if mix_stereo is not None else drums_stereo
             _prog("inferring", 52, "Transcribiendo con Fretformer 3 alineado al tempo original...")
+            f3_style = ({1: "safe", 2: "standard", 3: "wild"}.get(int(sensitivity), "standard") if use_f3_only else "standard")
             f3_comm_res = run_fretformer_v3(
                 f3_audio,
                 sr=SAMPLE_RATE,
@@ -990,7 +991,7 @@ def inject_pro_drums_into_song_dir(
                 bpm=float(med_bpm),
                 resolution=RES,
                 difficulty="expert",
-                style="standard",
+                style=f3_style,
                 device="auto",
                 title=song_name,
                 artist=song_artist,
