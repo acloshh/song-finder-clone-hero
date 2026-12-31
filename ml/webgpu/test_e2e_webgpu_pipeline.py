@@ -360,6 +360,16 @@ const gShapes = {{}};
 for (const n of gEmhx.expert) {{ const k = n.lanes.join(','); gShapes[k] = (gShapes[k] || 0) + 1; }}
 
 const chartTxt = DSP.buildFullChartText({{ name: 'Las Consecuencias', artist: 'Jaze', musicStream: 'song.ogg', clock: beatRes.clock, drumsEmhx: dEmhx, bassEmhx: bEmhx, guitarEmhx: gEmhx }});
+const stMatch = chartTxt.match(/\\[SyncTrack\\]\\r?\\n\\{{([\\s\\S]*?)\\}}/);
+if (!stMatch) throw new Error('Missing [SyncTrack]!');
+let prevTk = -1, prevKo = -1;
+for (const ln of stMatch[1].trim().split(/\\r?\\n/)) {{
+  const m = ln.trim().match(/^(\\d+)\\s*=\\s*(B|TS)\\s+(\\d+)$/);
+  if (!m) throw new Error('Bad SyncTrack line: ' + ln);
+  const tk = +m[1], ko = m[2] === 'B' ? 0 : 1;
+  if (tk < prevTk || (tk === prevTk && ko < prevKo)) throw new Error('Unsorted SyncTrack: ' + ln);
+  prevTk = tk; prevKo = ko;
+}}
 const sngOut = CHB.writeSng({{ version: 1, meta: [['name', 'Las Consecuencias'], ['artist', 'Jaze'], ['pro_drums', 'True']], files: [{{ name: 'notes.chart', data: new TextEncoder().encode(chartTxt) }}] }});
 const parsed = CHB.readSng(sngOut);
 const diffs = CHB.sngDifficulties(parsed);

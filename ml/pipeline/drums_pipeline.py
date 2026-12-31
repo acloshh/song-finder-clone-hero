@@ -1230,6 +1230,16 @@ def quantize_drum_hits(
         if 0 in slot:
             out.append((qt, 0, False))
         hands = [slot[l] for l in sorted(slot.keys()) if l != 0]
+        # Anti-double-tom guard: only keep 2 simultaneous toms when BOTH are strongly confident
+        # (prevents fake [tom1+tom2] pairs on light percussion / bongo / bleed while preserving rock fills).
+        tom_hands = [x for x in hands if not x["cymbal"] and x["lane"] in (2, 3, 4)]
+        if len(tom_hands) >= 2:
+            tom_hands_sorted = sorted(tom_hands, key=lambda x: (-x["prob"], -x["conf"]))
+            keep_toms = {tom_hands_sorted[0]["lane"]}
+            for th in tom_hands_sorted[1:]:
+                if float(th["prob"]) >= 0.72 and float(th["conf"]) >= 0.14:
+                    keep_toms.add(th["lane"])
+            hands = [x for x in hands if (x["cymbal"] or x["lane"] not in (2, 3, 4) or x["lane"] in keep_toms)]
         if len(hands) > 2:
             has_snare = any(x["cls"] == "snare" for x in hands)
             hands = sorted(

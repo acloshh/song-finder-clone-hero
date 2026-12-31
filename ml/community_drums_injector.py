@@ -214,17 +214,16 @@ def _build_skeleton_chart_from_beats(
     audio_stream_name: str = "song.ogg",
 ) -> str:
     """Create a minimal valid Clone Hero `.chart` skeleton when only audio + song.ini were provided."""
-    sync_lines = [f"  0 = TS {int(time_sig)}"]
+    sync_events: list[tuple[int, int, str]] = []
     if len(beats) >= 2:
-        last_b = -1
-        for i in range(len(beats) - 1):
-            dt = max(0.15, float(beats[i + 1]) - float(beats[i]))
-            milli_bpm = max(40_000, min(300_000, int(round((60.0 / dt) * 1000.0))))
-            if i == 0 or abs(milli_bpm - last_b) >= 400:
-                sync_lines.append(f"  {i * RES} = B {milli_bpm}")
-                last_b = milli_bpm
+        from pipeline.beat_grid import canonicalize_sync_track
+
+        _, canon_lines = canonicalize_sync_track(beats, res=RES, time_sig=time_sig, downbeat_p=0)
+        sync_lines = [f"  {ln}" for ln in canon_lines]
     else:
-        sync_lines.append(f"  0 = B {int(round(bpm * 1000))}")
+        sync_events.append((0, 0, f"  0 = B {int(round(bpm * 1000))}"))
+        sync_events.append((0, 1, f"  0 = TS {int(time_sig)}"))
+        sync_lines = [ln for _, _, ln in sync_events]
 
     safe_name = name.replace('"', "'")
     safe_artist = artist.replace('"', "'")

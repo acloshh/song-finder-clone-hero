@@ -78,6 +78,55 @@ def ensure_beats_start_at_zero(
     return arr, db
 
 
+def canonicalize_sync_track(
+    beats: list[float],
+    res: int = RES,
+    time_sig: int = 4,
+    downbeat_p: int = 0,
+) -> tuple[list[float], list[str]]:
+    """Build strictly-sorted Clone Hero [SyncTrack] lines (B before TS at identical ticks) AND
+    integrate exact `sync_beats` from those rounded milli-BPM values so `to_tick`/`to_sec` has
+    0.000 ms divergence from Clone Hero / YARG / Moonscraper."""
+    ts = max(1, int(time_sig))
+    arr, db = ensure_beats_start_at_zero(beats, downbeat_p=downbeat_p, time_sig=ts)
+    # If beat 0->1 is shorter than 350 BPM (~0.1714s), drop the tiny lead-in anchor so BPM stays legal
+    while len(arr) >= 3 and (arr[1] - arr[0]) < 0.172:
+        arr.pop(1)
+        db = (db - 1) % ts
+    if len(arr) < 2:
+        arr = [0.0, 0.5]
+        db = 0
+
+    bpm_events: list[tuple[int, int]] = []
+    sync_beats: list[float] = [0.0]
+    cur_sec = 0.0
+    prev_milli: int | None = None
+    for i in range(len(arr) - 1):
+        # Target arr[i+1] from actual integrated cur_sec so rounding never accumulates drift!
+        dt_target = float(arr[i + 1]) - cur_sec
+        if dt_target < 0.1715:
+            dt_target = max(0.1715, float(arr[i + 1] - arr[i]))
+        elif dt_target > 2.0:
+            dt_target = 2.0
+        bpm_milli = max(30_000, min(350_000, int(round((60.0 / dt_target) * 1000.0))))
+        if bpm_milli != prev_milli:
+            bpm_events.append((i * res, bpm_milli))
+            prev_milli = bpm_milli
+        dt_actual = 60_000.0 / float(bpm_milli)
+        cur_sec += dt_actual
+        sync_beats.append(cur_sec)
+
+    # Strictly sorted [SyncTrack]: ascending tick, with B (0) ALWAYS before TS (1) at the same tick!
+    events: list[tuple[int, int, str]] = [(tk, 0, f"{tk} = B {bm}") for tk, bm in bpm_events]
+    if db > 0 and db < ts and len(sync_beats) > db:
+        events.append((0, 1, f"0 = TS {db}"))
+        events.append((db * res, 1, f"{db * res} = TS {ts}"))
+    else:
+        events.append((0, 1, f"0 = TS {ts}"))
+    events.sort(key=lambda x: (x[0], x[1]))
+    return sync_beats, [line for _, _, line in events]
+
+
 def _best_phase_for_dt(env: np.ndarray, dt_exact: float, duration: float, fps: float) -> float:
     if len(env) == 0:
         return 0.0

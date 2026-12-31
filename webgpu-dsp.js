@@ -580,29 +580,41 @@
   }
 
   function buildClockFromBeats(beats, res = RES, timeSig = 4, downbeatIdx = 0) {
+    const ts = Math.max(1, timeSig | 0);
+    let db = ((downbeatIdx % ts) + ts) % ts;
     const clean = beats && beats.length >= 2 ? beats.slice() : [0.0, 0.5];
-    if (clean[0] > 0.001) clean.unshift(0.0);
-    else clean[0] = 0.0;
-
-    const segs = [];
-    for (let i = 0; i < clean.length - 1; i++) {
-      const dt = Math.max(0.15, Math.min(2.0, clean[i + 1] - clean[i]));
-      const bpm = 60.0 / dt;
-      segs.push({ tick: i * res, sec: clean[i], bpm, dt });
+    if (clean[0] > 0.001) {
+      clean.unshift(0.0);
+      db = (db + 1) % ts;
+    } else {
+      clean[0] = 0.0;
     }
-    const lastSeg = segs[segs.length - 1];
-    segs.push({ tick: (clean.length - 1) * res, sec: clean[clean.length - 1], bpm: lastSeg.bpm, dt: lastSeg.dt });
+    // Absorb any lead-in < 0.172s (> 350 BPM) so [SyncTrack] never clamps away from real beats
+    while (clean.length >= 3 && (clean[1] - clean[0]) < 0.172) {
+      clean.splice(1, 1);
+      db = ((db - 1) % ts + ts) % ts;
+    }
 
-    // Build compact SyncTrack BPM changes (dedup changes < 0.05 BPM)
+    // Integrate segs DIRECTLY from exact emitted milli-BPM events -> 0.000 ms divergence vs Clone Hero!
     const syncBpm = [];
+    const segs = [];
+    let curSec = 0.0;
     let lastMbpm = -1;
-    for (let i = 0; i < segs.length - 1; i++) {
-      const mbpm = Math.max(20000, Math.min(350000, Math.round(segs[i].bpm * 1000)));
-      if (i === 0 || Math.abs(mbpm - lastMbpm) >= 50) {
-        syncBpm.push({ tick: segs[i].tick, mbpm });
+    for (let i = 0; i < clean.length - 1; i++) {
+      let dtTarget = clean[i + 1] - curSec;
+      if (dtTarget < 0.1715) dtTarget = Math.max(0.1715, clean[i + 1] - clean[i]);
+      else if (dtTarget > 2.0) dtTarget = 2.0;
+      const mbpm = Math.max(30000, Math.min(350000, Math.round((60.0 / dtTarget) * 1000)));
+      if (i === 0 || mbpm !== lastMbpm) {
+        syncBpm.push({ tick: i * res, mbpm });
         lastMbpm = mbpm;
       }
+      const dtActual = 60000.0 / mbpm;
+      segs.push({ tick: i * res, sec: curSec, bpm: mbpm / 1000.0, dt: dtActual });
+      curSec += dtActual;
     }
+    const lastSeg = segs[segs.length - 1];
+    segs.push({ tick: (clean.length - 1) * res, sec: curSec, bpm: lastSeg.bpm, dt: lastSeg.dt });
 
     const toTick = sec => {
       if (sec <= 0) return 0;
@@ -618,7 +630,7 @@
       const bi = Math.min(segs.length - 1, Math.floor(tick / res));
       return segs[bi].sec + ((tick - segs[bi].tick) / res) * segs[bi].dt;
     };
-    return { res, timeSig, downbeatTick: (downbeatIdx % timeSig) * res, syncBpm, toTick, toSec };
+    return { res, timeSig: ts, downbeatIdx: db, downbeatTick: db * res, syncBpm, toTick, toSec };
   }
 
   /**
@@ -1547,6 +1559,7 @@
     const chSimPrev = new Float32Array(N);
     const notePitch = new Float32Array(N).fill(NaN);
     const noteConf = new Float32Array(N);
+    const bpPoly = new Uint8Array(N);
 
     for (let i = 0; i < N; i++) {
       const t0 = itemTimes[i];
@@ -1608,8 +1621,10 @@
           if (avg > bestVal) { bestVal = avg; bestSt = st; }
         }
         if (bestVal >= 0.16 && bestSt >= 0) {
-          // Compute prominence-weighted pitch centroid around active notes >= 0.55*bestVal (keeps chords stable!)
+          // Compute prominence-weighted pitch centroid AND count distinct active pitch classes (polyphony)
           const thr = Math.max(0.14, bestVal * 0.55);
+          const pcThr = Math.max(0.22, bestVal * 0.55);
+          let pcMask = 0, pcCount = 0;
           for (let st = 0; st < 52; st++) {
             let acc = 0.0;
             for (let f = f0; f < f1; f++) {
@@ -1618,9 +1633,14 @@
             }
             const avg = acc / cnt;
             if (avg >= thr) { wtSt += avg * st; sumTop += avg; }
+            if (avg >= pcThr) {
+              const bit = 1 << (st % 12);
+              if (!(pcMask & bit)) { pcMask |= bit; pcCount++; }
+            }
           }
           notePitch[i] = sumTop > 1e-6 ? wtSt / sumTop : bestSt;
           noteConf[i] = Math.min(1.0, bestVal * 1.6);
+          bpPoly[i] = pcCount;
         }
       }
       if (Number.isNaN(notePitch[i]) && ch1Cq) {
@@ -1648,7 +1668,7 @@
       const pHi = _percentile(validP, 90);
       pSpan = Math.max(7.0, pHi - pLo);
     }
-    return { spec60, chroma, simPrev, chSimPrev, notePitch, noteConf, pLo, pSpan };
+    return { spec60, chroma, simPrev, chSimPrev, notePitch, noteConf, bpPoly, pLo, pSpan };
   }
 
   function _viterbiGuitar(emissions, logD7, itemTimes, isChordSeq, specFeats, extraAnchor) {
@@ -1818,23 +1838,28 @@
       const pSingle = pCt[0], pAnyChord = pCt[1] + pCt[2];
 
       let allowChord;
+      const bpCount = specFeats && specFeats.bpPoly ? specFeats.bpPoly[i] : 0;
+      const hasBp = specFeats && specFeats.noteConf[i] >= 0.25 && bpCount > 0;
       if (dtPrev < 0.145 && dtNext < 0.145) {
         const sameStrum = specFeats && specFeats.simPrev[i] >= 0.92;
-        allowChord = (pAnyChord >= 0.78) && !!sameStrum;
+        allowChord = (pAnyChord >= 0.80) && !!sameStrum;
+      } else if (hasBp && bpCount <= 1) {
+        // BasicPitch hears a single melodic line -> prevent Rock Band power-chord spam unless model is overwhelmingly sure
+        allowChord = pAnyChord >= 0.72;
       } else {
-        allowChord = pAnyChord > Math.max(pSingle, 0.48);
+        allowChord = pAnyChord > Math.max(pSingle, bpCount >= 2 ? 0.56 : 0.64);
       }
       const isChord = allowChord ? 1 : 0;
-      const isTriad = (isChord && pCt[2] >= 0.55 && dtPrev >= 0.28 && dtNext >= 0.25) ? 1 : 0;
+      const isTriad = (isChord && pCt[2] >= 0.58 && dtPrev >= 0.28 && dtNext >= 0.25) ? 1 : 0;
       isChordSeq[i] = isChord;
       isTriadSeq[i] = isTriad;
 
-      // Melodic pitch anchor from BasicPitch / CQ (maps song pitch register smoothly across G..O!)
+      // Melodic pitch anchor from BasicPitch / CQ (maps song pitch register cleanly across all 5 frets G..O!)
       let targetFret = null, anchorW = 0.0;
-      if (specFeats && Number.isFinite(specFeats.notePitch[i]) && specFeats.noteConf[i] >= 0.25) {
+      if (specFeats && Number.isFinite(specFeats.notePitch[i]) && specFeats.noteConf[i] >= 0.22) {
         const normV = Math.max(0.0, Math.min(1.0, (specFeats.notePitch[i] - specFeats.pLo) / specFeats.pSpan));
-        targetFret = normV * 3.5 + 0.25;
-        anchorW = 0.34 * specFeats.noteConf[i];
+        targetFret = normV * 4.0;
+        anchorW = 0.52 * specFeats.noteConf[i];
       }
 
       for (let s = 0; s < S; s++) {
@@ -2258,8 +2283,19 @@
 
   function buildFullChartText({ name, artist, musicStream = 'song.ogg', clock, drumsEmhx, bassEmhx, guitarEmhx, lyrics = null }) {
     const escQ = s => String(s || '').replace(/"/g, "'");
-    const syncLines = [`  0 = TS ${clock.timeSig || 4}`];
-    for (const b of clock.syncBpm) syncLines.push(`  ${b.tick} = B ${b.mbpm}`);
+    // Strictly sorted [SyncTrack]: ascending tick, with B (0) ALWAYS before TS (1) at the same tick!
+    const syncEv = [];
+    for (const b of clock.syncBpm) syncEv.push([b.tick, 0, `  ${b.tick} = B ${b.mbpm}`]);
+    const ts = clock.timeSig || 4;
+    const db = clock.downbeatIdx || 0;
+    if (db > 0 && db < ts) {
+      syncEv.push([0, 1, `  0 = TS ${db}`]);
+      syncEv.push([db * (clock.res || RES), 1, `  ${db * (clock.res || RES)} = TS ${ts}`]);
+    } else {
+      syncEv.push([0, 1, `  0 = TS ${ts}`]);
+    }
+    syncEv.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const syncLines = syncEv.map(e => e[2]);
 
     const evLines = [];
     if (lyrics && lyrics.length) {

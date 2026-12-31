@@ -50,6 +50,7 @@ V7_GUITAR_DECODER_CFG = {
     "use_mag_pitch_dir": True,
 }
 
+GUITAR_MODE_FF2_DIRECT = "ff2_direct"
 GUITAR_MODE_CONFORMER_V1 = "conformer_v1"
 GUITAR_MODE_V12_GEN = "v12_gen"
 LEGACY_GUITAR_MODES = ("v1234", "v1_v4", "v12346", "v146", "v12346_v5on", "v7_ens", "v8_ens", "v10_ens")
@@ -329,8 +330,19 @@ def resolve_guitar_mode(
     requested: str,
     v12_model_available: bool,
     conformer_v1_available: bool = False,
+    ff2_available: bool = False,
 ) -> str:
-    """Resolve active guitar inference mode: prefer ``conformer_v1`` (GuitarWebGPU_V1), else ``v12_gen``, else legacy."""
+    """Resolve active guitar inference mode: prefer ``ff2_direct``, else ``conformer_v1``, else ``v12_gen``, else legacy."""
+    if requested == GUITAR_MODE_FF2_DIRECT:
+        if ff2_available:
+            return GUITAR_MODE_FF2_DIRECT
+        if conformer_v1_available:
+            log.warning("guitar ff2_direct requested but Fretformer 2 unavailable; falling back to conformer_v1")
+            return GUITAR_MODE_CONFORMER_V1
+        if v12_model_available:
+            log.warning("guitar ff2_direct requested but Fretformer 2 unavailable; falling back to v12_gen")
+            return GUITAR_MODE_V12_GEN
+        return "v10_ens"
     if requested == GUITAR_MODE_CONFORMER_V1:
         if conformer_v1_available:
             return GUITAR_MODE_CONFORMER_V1
@@ -345,8 +357,82 @@ def resolve_guitar_mode(
         log.warning("guitar v12_gen requested but no guitar_transformer_v12 checkpoint is loaded; using deprecated v10_ens")
         return "v10_ens"
     if requested in LEGACY_GUITAR_MODES:
-        log.info("guitar mode %r is DEPRECATED (default uses %r)", requested, GUITAR_MODE_CONFORMER_V1)
+        log.info("guitar mode %r is DEPRECATED (default uses %r)", requested, GUITAR_MODE_FF2_DIRECT)
     return requested
+
+
+def run_guitar_ff2_direct(
+    ff2_runner,
+    stems: dict[str, np.ndarray],
+    full_stereo: np.ndarray,
+    beats: list[float],
+    duration: float,
+    *,
+    temperature: float = 0.0,
+    top_p: float = 0.96,
+    res: int = RES,
+) -> tuple[list[dict], list[tuple[int, int | None]], list[tuple[int, str]], dict]:
+    """Direct Fretformer 2 autoregressive 5-fret transcription over all real separated stems (full, drums, bass, vocals, guitar, other)."""
+    if ff2_runner is None or len(beats) < 2:
+        return [], [], [], {"mode": GUITAR_MODE_FF2_DIRECT, "notes": 0}
+
+    ff_out = ff2_runner.transcribe_stems(
+        stems,
+        full_stereo,
+        beats,
+        audio_duration=duration,
+        difficulties=("expert",),
+        temperature=float(temperature),
+        top_p=float(top_p),
+        sr=SAMPLE_RATE,
+        res=res,
+    )
+    ff_exp = ff_out.get("expert") or {}
+    raw_notes = list(ff_exp.get("notes") or [])
+    notes: list[dict] = []
+    for n in raw_notes:
+        t_s = float(n.get("t", 0.0))
+        if t_s < 0.0 or t_s >= duration - 0.04:
+            continue
+        lanes = sorted({int(l) for l in (n.get("lanes") or []) if 0 <= int(l) <= 4 or int(l) == 7})
+        if not lanes:
+            continue
+        notes.append({
+            "tick": int(n["tick"]),
+            "t": t_s,
+            "lanes": lanes,
+            "len": int(n.get("len", 0)),
+            "hopo": bool(n.get("hopo", False)),
+            "tap": bool(n.get("tap", False)),
+        })
+    notes.sort(key=lambda x: x["tick"])
+    # Guard against runaway tap-mode sampling (e.g. >35% of notes marked tap): turn fast single-note runs into natural HOPOs
+    if notes and sum(1 for n in notes if n.get("tap")) > max(20, int(0.35 * len(notes))):
+        for i, n in enumerate(notes):
+            if n.get("tap"):
+                fast_prev = i > 0 and (n["tick"] - notes[i - 1]["tick"]) <= (res // 4 + 4) and notes[i - 1]["lanes"] != n["lanes"]
+                n["tap"] = False
+                if fast_prev and len(n["lanes"]) == 1:
+                    n["hopo"] = True
+    # Trim any sustains that collide with the following note
+    gap_margin = max(16, res // 6)
+    min_sus = max(32, res // 4)
+    for i, n in enumerate(notes):
+        if n["len"] > 0 and i + 1 < len(notes):
+            max_len = notes[i + 1]["tick"] - n["tick"] - gap_margin
+            if n["len"] > max_len:
+                n["len"] = max(0, max_len) if max_len >= min_sus else 0
+    solos = list(ff_exp.get("solos") or [])
+    sections = list(ff_exp.get("sections") or [])
+    info = {
+        "mode": GUITAR_MODE_FF2_DIRECT,
+        "notes": len(notes),
+        "hopos": sum(1 for n in notes if n.get("hopo")),
+        "taps": sum(1 for n in notes if n.get("tap")),
+        "solos": len(solos),
+        "sections": len(sections),
+    }
+    return notes, solos, sections, info
 
 
 class GuitarConformerV1Runner:

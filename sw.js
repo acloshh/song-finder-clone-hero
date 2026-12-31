@@ -1,5 +1,5 @@
 /* Caches the app itself so it opens offline and installs as an app. Songs and AI API calls always go to the network. */
-const CACHE = 'chb-v33-webgpu-guitar';
+const CACHE = 'chb-v34-sync-fix';
 const WEBGPU_MODEL_CACHE = 'chb-webgpu-models-v1';
 const SHELL = ['./', 'index.html', 'i18n.js', 'app.js', 'analytics.js', 'community.js', 'core/chb-core.js', 'packs.js', 'fx.js', 'preview.js', 'autochart.js', 'webgpu-dsp.js', 'webgpu-worker.js', 'webgpu-engine.js', 'manifest.webmanifest', 'icons/favicon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 

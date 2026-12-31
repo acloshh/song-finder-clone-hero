@@ -63,10 +63,19 @@ WINNING_DRUMS_MODE = "v12_clean" if (CHECKPOINTS_DIR / "drums_conformer_v12_best
 GUITAR_CONFORMER_V1_PT_PATH = CHECKPOINTS_DIR / "guitar_webgpu_v1_best.pt"
 GUITAR_CONFORMER_V1_ONNX_PATH = CHECKPOINTS_DIR / "guitar_webgpu_v1_fp16.onnx"
 GUITAR_V12_CKPT_PATH = CHECKPOINTS_DIR / "guitar_transformer_v12_best.pt"
+try:
+    from fretformer_v2 import is_fretformer_available as _is_ff2_available
+    _FF2_ON_DISK = bool(_is_ff2_available())
+except Exception:
+    _FF2_ON_DISK = False
 WINNING_GUITAR_ENSEMBLE = (
-    "conformer_v1"
-    if (GUITAR_CONFORMER_V1_PT_PATH.is_file() or GUITAR_CONFORMER_V1_ONNX_PATH.is_file())
-    else ("v12_gen" if GUITAR_V12_CKPT_PATH.is_file() else "v10_ens")
+    "ff2_direct"
+    if _FF2_ON_DISK
+    else (
+        "conformer_v1"
+        if (GUITAR_CONFORMER_V1_PT_PATH.is_file() or GUITAR_CONFORMER_V1_ONNX_PATH.is_file())
+        else ("v12_gen" if GUITAR_V12_CKPT_PATH.is_file() else "v10_ens")
+    )
 )
 
 
@@ -270,7 +279,7 @@ def _ensure_models() -> tuple:
 
             fretformer_v2 = None
             fretformer_v2_ready = False
-            if WINNING_GUITAR_ENSEMBLE == "v10_ens":
+            if WINNING_GUITAR_ENSEMBLE in ("ff2_direct", "v10_ens"):
                 try:
                     from fretformer_v2 import FretformerV2, is_fretformer_available
 
@@ -365,7 +374,10 @@ def _ensure_models() -> tuple:
                 log.warning("Basic Pitch preload failed: %s", exc)
 
             guitar_conformer_v1 = None
-            if WINNING_GUITAR_ENSEMBLE == "conformer_v1":
+            if WINNING_GUITAR_ENSEMBLE == "conformer_v1" or (
+                WINNING_GUITAR_ENSEMBLE == "ff2_direct"
+                and (GUITAR_CONFORMER_V1_PT_PATH.is_file() or GUITAR_CONFORMER_V1_ONNX_PATH.is_file())
+            ):
                 try:
                     from pipeline.guitar_pipeline import load_guitar_conformer_v1
 
@@ -498,6 +510,8 @@ def _active_drums_model_desc() -> str:
 
 
 def _active_guitar_model_desc() -> str | None:
+    if WINNING_GUITAR_ENSEMBLE == "ff2_direct" and (_MODELS.get("fretformer_v2_ready") or _FF2_ON_DISK):
+        return "fretformer_v2(6stem_direct+emhx)"
     if WINNING_GUITAR_ENSEMBLE == "conformer_v1" and (
         _MODELS.get("guitar_conformer_v1") is not None
         or GUITAR_CONFORMER_V1_PT_PATH.is_file()
@@ -856,6 +870,7 @@ def _startup_load() -> None:
 @app.get("/api/ai/status")
 def ai_status(request: Request):
     v12_drums_ready = (CHECKPOINTS_DIR / "drums_conformer_v12_best.pt").is_file()
+    ff2_guitar_ready = bool(_MODELS.get("fretformer_v2_ready") or _FF2_ON_DISK)
     conformer_guitar_ready = bool(
         _MODELS.get("guitar_conformer_v1") is not None
         or GUITAR_CONFORMER_V1_PT_PATH.is_file()
@@ -865,18 +880,18 @@ def ai_status(request: Request):
     ready = (v12_drums_ready or (ONNX_PATH.is_file() and META_PATH.is_file())) and (
         UVR_HTDEMUCS_REPO.is_dir() or _MODELS["demucs"] is not None or _MODELS["studio_mode_ready"]
     )
-    guitar_ready = bool(conformer_guitar_ready or v12_guitar_ready or (GUITAR_ONNX_PATH.is_file() and GUITAR_META_PATH.is_file()))
+    guitar_ready = bool(ff2_guitar_ready or conformer_guitar_ready or v12_guitar_ready or (GUITAR_ONNX_PATH.is_file() and GUITAR_META_PATH.is_file()))
     guitar_model_desc = _active_guitar_model_desc()
     providers = _MODELS["providers"] or get_ort_providers()
     gpu_label = _MODELS.get("gpu_name") or get_torch_device()[1]
     if gpu_label == "CPU" and "DmlExecutionProvider" in providers:
         gpu_label = "AMD Radeon RX 6600 (DirectML)"
-    active_version = "V12" if (v12_drums_ready or conformer_guitar_ready or v12_guitar_ready) else "V11"
+    active_version = "V12" if (v12_drums_ready or ff2_guitar_ready or conformer_guitar_ready or v12_guitar_ready) else "V11"
     return {
         "ready": ready,
         "version": active_version,
         "drums_version": "V12" if v12_drums_ready else "V11",
-        "guitar_version": "ConformerV1" if conformer_guitar_ready else ("V12" if v12_guitar_ready else "V10"),
+        "guitar_version": "Fretformer2" if ff2_guitar_ready else ("ConformerV1" if conformer_guitar_ready else ("V12" if v12_guitar_ready else "V10")),
         "mode": "cloud_quota" if _QUOTA.enabled else "local_unlimited",
         "quota": _QUOTA.snapshot(_client_ip(request)),
         "kofi_url": KOFI_URL,

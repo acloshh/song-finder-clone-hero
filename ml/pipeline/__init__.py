@@ -18,6 +18,7 @@ from pipeline.beat_grid import (
     _build_elastic_bar_beats,
     _build_steady_beats,
     build_smart_lead_stem,
+    canonicalize_sync_track,
     ensure_beats_start_at_zero,
     estimate_beat_grid,
     estimate_smart_beat_grid,
@@ -64,11 +65,13 @@ from pipeline.drums_pipeline import (
 )
 from pipeline.guitar_pipeline import (
     GUITAR_MODE_CONFORMER_V1,
+    GUITAR_MODE_FF2_DIRECT,
     GUITAR_MODE_V12_GEN,
     LEGACY_GUITAR_MODES,
     load_guitar_conformer_v1,
     resolve_guitar_mode,
     run_guitar_conformer_v1,
+    run_guitar_ff2_direct,
     run_guitar_v12_gen,
     V7_GUITAR_DECODER_CFG,
     V7_GUITAR_HEAD_WEIGHTS,

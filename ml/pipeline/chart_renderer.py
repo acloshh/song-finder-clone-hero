@@ -32,6 +32,7 @@ from pipeline.beat_grid import (
     _beat_grid_alignment_err,
     _build_steady_beats,
     build_smart_lead_stem,
+    canonicalize_sync_track,
     ensure_beats_start_at_zero,
     estimate_smart_beat_grid,
     make_sec_converter,
@@ -47,9 +48,11 @@ from pipeline.drums_pipeline import (
 )
 from pipeline.guitar_pipeline import (
     GUITAR_MODE_CONFORMER_V1,
+    GUITAR_MODE_FF2_DIRECT,
     GUITAR_MODE_V12_GEN,
     resolve_guitar_mode,
     run_guitar_conformer_v1,
+    run_guitar_ff2_direct,
     run_guitar_v12_gen,
     V7_GUITAR_DECODER_CFG,
     V8_YOURMT3_FUSE_WEIGHTS,
@@ -81,6 +84,8 @@ def render_chart_text(
     bass_notes: list[dict] | None = None,
     star_power_bass: list[tuple[int, int]] | None = None,
     time_sig: int = 4,
+    downbeat_p: int = 0,
+    sync_lines: list[str] | None = None,
     guitar_diffs: dict[str, list[dict]] | None = None,
     bass_diffs: dict[str, list[dict]] | None = None,
     drum_diffs: dict[str, list[tuple[int, int, bool]]] | None = None,
@@ -89,14 +94,10 @@ def render_chart_text(
     if beats and abs(float(beats[0])) > 0.005:
         log.warning("render_chart_text received beats[0]=%.4fs != 0.0 with Offset=0; chart would drift early!", float(beats[0]))
     q = lambda s: str(s).replace('"', "'")
-    sync = [f"0 = TS {int(time_sig)}"]
-    prev_bpm_milli = None
-    for i in range(len(beats) - 1):
-        bpm = 60.0 / max(1e-3, float(beats[i + 1] - beats[i]))
-        bpm_milli = int(round(min(999.0, bpm) * 1000.0))
-        if bpm_milli != prev_bpm_milli:
-            sync.append(f"{i * res} = B {bpm_milli}")
-            prev_bpm_milli = bpm_milli
+    if sync_lines is not None:
+        sync = list(sync_lines)
+    else:
+        _, sync = canonicalize_sync_track(beats, res=res, time_sig=time_sig, downbeat_p=downbeat_p)
 
     last_tick = 0
     if drum_notes:
@@ -559,6 +560,7 @@ def process_audio_to_sng(
         beats, bpm, is_click = beats_h, bpm_h, click_h
         downbeat_p = _align_downbeat(beats, probs, fps=FPS)
     beats, downbeat_p = ensure_beats_start_at_zero(beats, downbeat_p=downbeat_p, time_sig=time_sig)
+    beats, sync_lines = canonicalize_sync_track(beats, res=RES, time_sig=time_sig, downbeat_p=downbeat_p)
     downbeat_tick = downbeat_p * RES
     to_tick = make_tick_converter(beats, res=RES)
     to_sec = make_sec_converter(beats, res=RES)
@@ -602,11 +604,13 @@ def process_audio_to_sng(
         guitar_ensemble_mode,
         guitar_v12_model is not None,
         conformer_v1_available=guitar_conformer_v1 is not None,
+        ff2_available=fretformer_v2 is not None,
     )
+    use_ff2_direct = active_guitar_mode == GUITAR_MODE_FF2_DIRECT
     use_conformer_v1 = active_guitar_mode == GUITAR_MODE_CONFORMER_V1
     use_v12_gen = active_guitar_mode == GUITAR_MODE_V12_GEN
     guitar_v12_info: dict = {}
-    if want_guitar and lead_stereo is not None and not use_conformer_v1:
+    if want_guitar and lead_stereo is not None and not use_conformer_v1 and not use_ff2_direct:
         bp_raw = None
         if use_basic_pitch and not use_v12_gen:
             try:
@@ -658,7 +662,53 @@ def process_audio_to_sng(
     g_hopo_probs = None
     g_tap_probs = None
     g_probs_27 = None
-    if want_guitar and lead_stereo is not None and use_conformer_v1:
+    if want_guitar and stems is not None and use_ff2_direct:
+        say("guitar", 74, "Generando Guitarra IA con Fretformer 2 sobre 6 stems reales...")
+        try:
+            guitar_notes, ff2_solos_raw, ff2_sections_raw, guitar_v12_info = run_guitar_ff2_direct(
+                fretformer_v2,
+                stems,
+                stereo,
+                beats,
+                duration,
+                res=RES,
+            )
+            if guitar_notes:
+                for n in guitar_notes:
+                    if n.get("tap"):
+                        ff2_tap_ticks.add(int(n["tick"]))
+                    elif n.get("hopo"):
+                        ff2_hopo_ticks.add(int(n["tick"]))
+                used_fretformer_v2 = True
+                guitar_mode = GUITAR_MODE_FF2_DIRECT
+                used_guitar_ai = True
+        except Exception as exc:
+            log.warning("Chart pipeline fallback triggered (%s): %s", "guitar_ff2_direct", exc)
+            guitar_notes = []
+        if not guitar_notes and guitar_conformer_v1 is not None and lead_stereo is not None:
+            say("guitar", 76, "Fallback Guitarra Conformer sobre stem aislado...")
+            try:
+                guitar_notes, g_hopo_probs, g_tap_probs, guitar_v12_info = run_guitar_conformer_v1(
+                    guitar_conformer_v1,
+                    lead_mono,
+                    to_tick=to_tick,
+                    to_sec=to_sec,
+                    beats=beats,
+                    downbeat_tick=downbeat_tick,
+                    duration=duration,
+                    sensitivity=sensitivity,
+                    res=RES,
+                    repeating_sections=repeating_secs,
+                )
+                guitar_mode = GUITAR_MODE_CONFORMER_V1
+                used_guitar_ai = bool(guitar_notes)
+            except Exception:
+                guitar_notes = []
+        if not guitar_notes and lead_stereo is not None:
+            say("guitar", 76, "Analizando pista aislada de guitarra/otros...")
+            guitar_notes = build_guitar_from_other_stem(lead_mono, to_tick, duration, sensitivity=sensitivity, res=RES)
+            guitar_mode = "heuristic_fallback"
+    elif want_guitar and lead_stereo is not None and use_conformer_v1:
         say("guitar", 74, "Generando Guitarra Neuronal Conformer sobre stem aislado...")
         try:
             guitar_notes, g_hopo_probs, g_tap_probs, guitar_v12_info = run_guitar_conformer_v1(
@@ -1132,7 +1182,7 @@ def process_audio_to_sng(
             from structure_analyzer import annotate_guitar_hopos, extract_solo_ranges, generate_star_power_phrases
 
             if guitar_notes:
-                if guitar_mode != GUITAR_MODE_V12_GEN:  # V12 predicts HOPO/TAP itself
+                if guitar_mode not in (GUITAR_MODE_V12_GEN, GUITAR_MODE_FF2_DIRECT):  # V12 / FF2 predict HOPO/TAP natively
                     annotate_guitar_hopos(
                         guitar_notes,
                         res=RES,
@@ -1237,6 +1287,7 @@ def process_audio_to_sng(
     }
     d_tag = _d_tags.get(active_drums_mode, "Pro Drums + DrumSep" if drumsep_used else "Pro Drums")
     _g_tags = {
+        "ff2_direct": "Guitar IA (Fretformer 2)",
         "conformer_v1": "Guitar IA Conformer (Isolated Stem)",
         "v12_gen": "Guitar IA V12 (Transformer + YourMT3+)" if used_yourmt3 else "Guitar IA V12 (Transformer)",
         "ensemble_v10": "Guitar IA V10 (Split-Heads + YourMT3+ + Fretformer 2)",
@@ -1278,12 +1329,12 @@ def process_audio_to_sng(
         bass_notes=bass_notes or None,
         star_power_bass=sp_bass or None,
         time_sig=time_sig,
+        downbeat_p=downbeat_p,
+        sync_lines=sync_lines,
         guitar_diffs=guitar_diffs,
         bass_diffs=bass_diffs,
         drum_diffs=drum_diffs,
     )
-    if downbeat_tick > 0:
-        chart_text = chart_text.replace(f"  0 = TS {time_sig}\r\n", f"  0 = TS {downbeat_p}\r\n  {downbeat_tick} = TS {time_sig}\r\n", 1)
     sng_bytes = build_sng_package(
         name=name,
         artist=artist,
