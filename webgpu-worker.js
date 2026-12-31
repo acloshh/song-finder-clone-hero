@@ -804,7 +804,7 @@ async function handleCommunityInject(msg) {
   const drStartPct = beatResult ? 22 : 5;
   const drSpanPct = addBass ? 58 : 82;
   const dr = await runMelSplitAndProDrums(drumsMono, { isIsolated, id, pctBase: drStartPct, pctSpan: drSpanPct });
-  const hits = CHB_DSP.probsToDrumHits(dr.probs, dr.T, dr.valThresholds, { sensitivity, bpm: clock.medBpm, useDynamicGap: true });
+  const hits = CHB_DSP.probsToDrumHits(dr.probs, dr.T, dr.valThresholds, { sensitivity, bpm: clock.medBpm, useDynamicGap: true, dsEnvs: dr.dsEnvs });
   const expertDrums = CHB_DSP.quantizeDrumHits(hits, clock.toTick, clock.toSec, { res: clock.res });
   const drumsEmhx = includeEmhx
     ? CHB_DSP.downchartProDrumsEMHX(expertDrums, { bpm: clock.medBpm, downbeatTick: 0, res: clock.res })
@@ -1032,7 +1032,7 @@ async function handleAudioToChart(msg) {
     const dr = await runMelSplitAndProDrums(mono44k, {
       isIsolated: false, id, pctBase: 18, pctSpan: includeBass ? 36 : 46,
     });
-    const hits = CHB_DSP.probsToDrumHits(dr.probs, dr.T, dr.valThresholds, { sensitivity, bpm: beatRes.bpm, useDynamicGap: true });
+    const hits = CHB_DSP.probsToDrumHits(dr.probs, dr.T, dr.valThresholds, { sensitivity, bpm: beatRes.bpm, useDynamicGap: true, dsEnvs: dr.dsEnvs });
     const expDrums = CHB_DSP.quantizeDrumHits(hits, clock.toTick, clock.toSec, { res: clock.res });
     drumsEmhx = CHB_DSP.downchartProDrumsEMHX(expDrums, { bpm: beatRes.bpm, downbeatTick: clock.downbeatTick, res: clock.res });
     drumHitsCount = expDrums.length;
@@ -1138,7 +1138,7 @@ async function handleEnrichDrums(msg) {
   const { id, drumsMono, duration, sngBytes, isIsolated = false, sensitivity = 2 } = msg;
   const sng = CHB.readSng(new Uint8Array(sngBytes));
   const dr = await runMelSplitAndProDrums(drumsMono, { isIsolated, id, pctBase: 5, pctSpan: 85 });
-  const hits = CHB_DSP.probsToDrumHits(dr.probs, dr.T, dr.valThresholds, { sensitivity, bpm: 120, useDynamicGap: true });
+  const hits = CHB_DSP.probsToDrumHits(dr.probs, dr.T, dr.valThresholds, { sensitivity, bpm: 120, useDynamicGap: true, dsEnvs: dr.dsEnvs });
   CHB.addDrumTrack(sng, hits);
   const out = CHB.writeSng(sng);
   postProg(id, 'done', 100, 'Listo');

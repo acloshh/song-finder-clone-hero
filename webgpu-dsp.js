@@ -1179,7 +1179,7 @@
     return kept.map(f => f / fps);
   }
 
-  function probsToDrumHits(probs, T, thresholds, { sensitivity = 2, bpm = null, useDynamicGap = true } = {}) {
+  function probsToDrumHits(probs, T, thresholds, { sensitivity = 2, bpm = null, useDynamicGap = true, dsEnvs = null, tomSilenceGate = 0.0, tomKsBleedGate = 0.18 } = {}) {
     const sensOffset = [0.08, 0.04, 0.0, -0.05][Math.max(0, Math.min(3, sensitivity | 0))];
     const effTh = thresholds.map(th => Math.min(0.90, Math.max(0.25, th + sensOffset)));
 
@@ -1189,13 +1189,52 @@
       return a;
     };
 
-    // Gated tom fill boost
+    // Song-relative tom bleed cap (dsEnvs order: 0=kick, 1=snare, 2=toms, 3=hh, 4=ride, 5=crash)
+    const hasDs = !!(dsEnvs && dsEnvs.length >= 3 * T && T > 0);
+    let tomRelCap = 0;
+    if (hasDs && tomKsBleedGate > 0) {
+      const soloTms = [];
+      for (const tcIdx of [3, 5, 7]) {
+        const pks = pickPeaks(getCol(tcIdx), effTh[tcIdx], MIN_GAP_FRAMES[tcIdx], { bpm, dynamicSuppression: useDynamicGap });
+        for (const tPk of pks) {
+          const fpk = Math.min(T - 1, Math.max(0, Math.round(tPk * FPS)));
+          const loS = Math.max(0, fpk - 2), hiS = Math.min(T, fpk + 3);
+          let kM = 0, sM = 0, tmM = 0;
+          for (let k = loS; k < hiS; k++) {
+            if (probs[k * 8 + 0] > kM) kM = probs[k * 8 + 0];
+            if (probs[k * 8 + 1] > sM) sM = probs[k * 8 + 1];
+            if (dsEnvs[2 * T + k] > tmM) tmM = dsEnvs[2 * T + k];
+          }
+          if (kM < 0.50 && sM < 0.50) soloTms.push(tmM);
+        }
+      }
+      const tomMed = soloTms.length >= 3 ? _median(soloTms) : _percentile(dsEnvs.subarray(2 * T, 3 * T), 99.5);
+      if (tomMed >= 0.35) tomRelCap = Math.min(tomKsBleedGate, 0.30 * tomMed);
+    }
+
+    const isTomKsBleed = (f, pTom) => {
+      if (tomRelCap <= 0 || pTom >= 0.85) return false;
+      const lo2 = Math.max(0, f - 2), hi2 = Math.min(T, f + 3);
+      let eTm = 0, eKk = 0, eSn = 0, kPr = 0, sPr = 0;
+      for (let k = lo2; k < hi2; k++) {
+        if (dsEnvs[2 * T + k] > eTm) eTm = dsEnvs[2 * T + k];
+        if (dsEnvs[0 * T + k] > eKk) eKk = dsEnvs[0 * T + k];
+        if (dsEnvs[1 * T + k] > eSn) eSn = dsEnvs[1 * T + k];
+        if (probs[k * 8 + 0] > kPr) kPr = probs[k * 8 + 0];
+        if (probs[k * 8 + 1] > sPr) sPr = probs[k * 8 + 1];
+      }
+      if (eTm >= tomRelCap) return false;
+      return (kPr >= 0.82 && eKk >= 0.60) || (sPr >= 0.82 && eSn >= 0.60);
+    };
+
+    // Gated tom fill boost (skip K/S bleed anchors)
     const fillMask = new Uint8Array(T);
     const padFill = Math.round(0.28 * FPS);
     for (const cIdx of [3, 5, 7]) {
       const anchors = pickPeaks(getCol(cIdx), Math.min(0.90, effTh[cIdx] + 0.05), MIN_GAP_FRAMES[cIdx], { bpm, dynamicSuppression: useDynamicGap });
       for (const t of anchors) {
-        const f = Math.round(t * FPS);
+        const f = Math.min(T - 1, Math.max(0, Math.round(t * FPS)));
+        if (isTomKsBleed(f, probs[f * 8 + cIdx])) continue;
         for (let k = Math.max(0, f - padFill); k <= Math.min(T - 1, f + padFill); k++) fillMask[k] = 1;
       }
     }
@@ -1219,6 +1258,16 @@
           let kMax = 0;
           for (let k = Math.max(0, f - 2); k < Math.min(T, f + 3); k++) if (probs[k * 8 + 0] > kMax) kMax = probs[k * 8 + 0];
           if (kMax >= 0.75 && (pVal < 0.72 || (!inFill && pVal < 0.76))) continue;
+        }
+        // Acoustic song-relative tom bleed gate (suppresses fake toms on pure kicks/snares without harming electronic/cowbell kits)
+        if ((cIdx === 3 || cIdx === 5 || cIdx === 7) && hasDs) {
+          if (tomSilenceGate > 0 && pVal < 0.94) {
+            const lo2 = Math.max(0, f - 2), hi2 = Math.min(T, f + 3);
+            let eTm = 0;
+            for (let k = lo2; k < hi2; k++) if (dsEnvs[2 * T + k] > eTm) eTm = dsEnvs[2 * T + k];
+            if (eTm < tomSilenceGate) continue;
+          }
+          if (isTomKsBleed(f, pVal)) continue;
         }
         let conf = (pVal - usedTh) / Math.max(0.05, 1.0 - usedTh);
         if (inFill) conf += 0.05;
@@ -1407,11 +1456,18 @@
       }
     }
 
-    // Enforce physical 2-hand limit per tick (kick + at most 2 hands)
+    // Enforce physical 2-hand limit per tick (kick + at most 2 hands) + anti-double-tom guard
     const notes = [];
     for (const qt of sortedQts) {
       const slot = byTick.get(qt);
       if (!slot || !slot.size) continue;
+      const tomEntries = [...slot.entries()].filter(([l, h]) => !h.cymbal && (l === 2 || l === 3 || l === 4));
+      if (tomEntries.length >= 2) {
+        tomEntries.sort((a, b) => (b[1].prob - a[1].prob) || (b[1].conf - a[1].conf));
+        for (const [dropL, th] of tomEntries.slice(1)) {
+          if (th.prob < 0.72 || th.conf < 0.14) slot.delete(dropL);
+        }
+      }
       const hands = [...slot.entries()].filter(([l]) => l !== 0).sort((a, b) => b[1].conf - a[1].conf);
       if (hands.length > 2) for (const [dropL] of hands.slice(2)) slot.delete(dropL);
       for (const l of [...slot.keys()].sort((a, b) => a - b)) {

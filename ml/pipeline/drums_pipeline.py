@@ -41,6 +41,8 @@ V7_DRUM_DECODER_CFG = {
     "snare_kick_bleed_gate": 0.12,
     "snare_ghost_burst_gate": 0.14,
     "kick_silence_gate": 0.045,
+    "tom_silence_gate": 0.0,
+    "tom_ks_bleed_gate": 0.18,
     "kick_companion_rescue": True,
 }
 
@@ -778,6 +780,8 @@ def probs_to_hits(
     snare_kick_bleed_gate: float = 0.0,
     snare_ghost_burst_gate: float = 0.0,
     kick_silence_gate: float = 0.0,
+    tom_silence_gate: float = 0.0,
+    tom_ks_bleed_gate: float = 0.0,
     kick_companion_rescue: bool = False,
     bpm: float | None = None,
     use_dynamic_gap: bool = True,
@@ -790,7 +794,45 @@ def probs_to_hits(
         for c_idx in range(len(DRUM_CLASSES))
     ]
 
-    # Gated Tom Fill Boost: mark +-0.28s context only around strong tom anchors
+    # Precompute song-relative DrumSep tom energy reference so K/S bleed gating only activates
+    # on songs where DrumSep actually captures toms/bongos (leaving electronic/cowbell kits untouched).
+    ds_tm_arr = drumsep_envs.get("toms") if drumsep_envs is not None else None
+    ds_kk_arr = drumsep_envs.get("kick") if drumsep_envs is not None else None
+    ds_sn_arr = drumsep_envs.get("snare") if drumsep_envs is not None else None
+    has_ds_tm = ds_tm_arr is not None and len(ds_tm_arr) == n_frames and n_frames > 0
+    has_ds_kk = ds_kk_arr is not None and len(ds_kk_arr) == n_frames and n_frames > 0
+    has_ds_sn = ds_sn_arr is not None and len(ds_sn_arr) == n_frames and n_frames > 0
+    tom_rel_cap = 0.0
+    if tom_ks_bleed_gate > 0.0 and has_ds_tm and (has_ds_kk or has_ds_sn):
+        solo_tms: list[float] = []
+        for tc_idx in (3, 5, 7):
+            for t_pk in pick_peaks(
+                probs[:, tc_idx],
+                eff_thresholds[tc_idx],
+                MIN_GAP_FRAMES[tc_idx],
+                fps=fps,
+                bpm=bpm,
+                dynamic_suppression=use_dynamic_gap,
+            ):
+                fpk = min(n_frames - 1, max(0, int(round(t_pk * fps))))
+                lo_s, hi_s = max(0, fpk - 2), min(n_frames, fpk + 3)
+                if float(np.max(probs[lo_s:hi_s, 0])) < 0.50 and float(np.max(probs[lo_s:hi_s, 1])) < 0.50:
+                    solo_tms.append(float(np.max(ds_tm_arr[lo_s:hi_s])))
+        tom_med = float(np.median(solo_tms)) if len(solo_tms) >= 3 else float(np.percentile(ds_tm_arr, 99.5))
+        if tom_med >= 0.35:
+            tom_rel_cap = min(float(tom_ks_bleed_gate), 0.30 * tom_med)
+
+    def _is_tom_ks_bleed(f_idx: int, p_tom: float) -> bool:
+        if tom_rel_cap <= 0.0 or p_tom >= 0.85:
+            return False
+        lo2, hi2 = max(0, f_idx - 2), min(n_frames, f_idx + 3)
+        if float(np.max(ds_tm_arr[lo2:hi2])) >= tom_rel_cap:
+            return False
+        k_hit = has_ds_kk and float(np.max(probs[lo2:hi2, 0])) >= 0.82 and float(np.max(ds_kk_arr[lo2:hi2])) >= 0.60
+        s_hit = has_ds_sn and float(np.max(probs[lo2:hi2, 1])) >= 0.82 and float(np.max(ds_sn_arr[lo2:hi2])) >= 0.60
+        return bool(k_hit or s_hit)
+
+    # Gated Tom Fill Boost: mark +-0.28s context only around strong non-bleed tom anchors
     fill_mask = np.zeros(n_frames, dtype=bool)
     pad_fill = int(round(0.28 * fps))
     for c_idx in (3, 5, 7):
@@ -804,7 +846,9 @@ def probs_to_hits(
             dynamic_suppression=use_dynamic_gap,
         )
         for t in anchors:
-            f = int(round(t * fps))
+            f = min(n_frames - 1, max(0, int(round(t * fps)))) if n_frames else 0
+            if n_frames and _is_tom_ks_bleed(f, float(probs[f, c_idx])):
+                continue
             fill_mask[max(0, f - pad_fill) : min(n_frames, f + pad_fill + 1)] = True
 
     raw_hits: list[dict] = []
@@ -891,6 +935,12 @@ def probs_to_hits(
                     ds_kk = drumsep_envs.get("kick")
                     if ds_kk is not None and len(ds_kk) == n_frames and float(np.max(ds_kk[lo2:hi2])) < kick_silence_gate:
                         continue
+                elif c_idx in (3, 5, 7) and (tom_silence_gate > 0.0 or tom_rel_cap > 0.0):
+                    if has_ds_tm:
+                        if tom_silence_gate > 0.0 and p_val < 0.94 and float(np.max(ds_tm_arr[lo2:hi2])) < tom_silence_gate:
+                            continue
+                        if _is_tom_ks_bleed(f, p_val):
+                            continue
 
             conf = (p_val - used_th) / max(0.05, 1.0 - used_th)
             if in_fill:
