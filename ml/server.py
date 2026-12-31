@@ -60,8 +60,14 @@ GUITAR_MODEL_NAME_V1 = "guitar_v1"
 BASS_MODEL_NAME_V1 = "bass_v1"
 
 WINNING_DRUMS_MODE = "v12_clean" if (CHECKPOINTS_DIR / "drums_conformer_v12_best.pt").is_file() else "v11_ens"
+GUITAR_CONFORMER_V1_PT_PATH = CHECKPOINTS_DIR / "guitar_webgpu_v1_best.pt"
+GUITAR_CONFORMER_V1_ONNX_PATH = CHECKPOINTS_DIR / "guitar_webgpu_v1_fp16.onnx"
 GUITAR_V12_CKPT_PATH = CHECKPOINTS_DIR / "guitar_transformer_v12_best.pt"
-WINNING_GUITAR_ENSEMBLE = "v12_gen" if GUITAR_V12_CKPT_PATH.is_file() else "v10_ens"
+WINNING_GUITAR_ENSEMBLE = (
+    "conformer_v1"
+    if (GUITAR_CONFORMER_V1_PT_PATH.is_file() or GUITAR_CONFORMER_V1_ONNX_PATH.is_file())
+    else ("v12_gen" if GUITAR_V12_CKPT_PATH.is_file() else "v10_ens")
+)
 
 
 def _resolve_drums_paths() -> tuple[str, Path, Path]:
@@ -131,6 +137,7 @@ _MODELS = {
     "drum_refiner_v11_sess": None,
     "drum_refiner_v11_meta": None,
     "guitar_sess": None,
+    "guitar_conformer_v1": None,
     "guitar_v12_model": None,
     "guitar_meta": None,
     "guitar_v7_sess": None,
@@ -357,8 +364,27 @@ def _ensure_models() -> tuple:
             except Exception as exc:
                 log.warning("Basic Pitch preload failed: %s", exc)
 
+            guitar_conformer_v1 = None
+            if WINNING_GUITAR_ENSEMBLE == "conformer_v1":
+                try:
+                    from pipeline.guitar_pipeline import load_guitar_conformer_v1
+
+                    guitar_conformer_v1 = load_guitar_conformer_v1(
+                        GUITAR_CONFORMER_V1_PT_PATH,
+                        GUITAR_CONFORMER_V1_ONNX_PATH,
+                        device=torch_dev_str,
+                        providers=providers,
+                    )
+                except Exception as exc:
+                    log.warning("GuitarConformerV1 failed to load (%s); checking V12 fallback", exc)
+                    guitar_conformer_v1 = None
+
             guitar_v12_model = None
-            if WINNING_GUITAR_ENSEMBLE == "v12_gen":
+            if WINNING_GUITAR_ENSEMBLE == "v12_gen" or (
+                WINNING_GUITAR_ENSEMBLE == "conformer_v1"
+                and guitar_conformer_v1 is None
+                and GUITAR_V12_CKPT_PATH.is_file()
+            ):
                 try:
                     from guitar_transformer_v12 import load_guitar_v12_model
 
@@ -386,6 +412,7 @@ def _ensure_models() -> tuple:
                 drum_refiner_v11_sess=drum_refiner_v11_sess,
                 drum_refiner_v11_meta=drum_refiner_v11_meta,
                 guitar_sess=guitar_sess,
+                guitar_conformer_v1=guitar_conformer_v1,
                 guitar_v12_model=guitar_v12_model,
                 guitar_meta=guitar_meta,
                 guitar_v7_sess=guitar_v7_sess,
@@ -471,6 +498,14 @@ def _active_drums_model_desc() -> str:
 
 
 def _active_guitar_model_desc() -> str | None:
+    if WINNING_GUITAR_ENSEMBLE == "conformer_v1" and (
+        _MODELS.get("guitar_conformer_v1") is not None
+        or GUITAR_CONFORMER_V1_PT_PATH.is_file()
+        or GUITAR_CONFORMER_V1_ONNX_PATH.is_file()
+    ):
+        runner = _MODELS.get("guitar_conformer_v1")
+        backend = getattr(runner, "backend_label", "torch")
+        return f"guitar_conformer_v1(isolated_stem+ergo|{backend})"
     if WINNING_GUITAR_ENSEMBLE == "v12_gen" and (_MODELS.get("guitar_v12_model") is not None or GUITAR_V12_CKPT_PATH.is_file()):
         return "guitar_transformer_v12(grid_seq2seq+best_of_8+verifier)"
     guitar_ready = GUITAR_ONNX_PATH.is_file() and GUITAR_META_PATH.is_file()
@@ -821,22 +856,27 @@ def _startup_load() -> None:
 @app.get("/api/ai/status")
 def ai_status(request: Request):
     v12_drums_ready = (CHECKPOINTS_DIR / "drums_conformer_v12_best.pt").is_file()
+    conformer_guitar_ready = bool(
+        _MODELS.get("guitar_conformer_v1") is not None
+        or GUITAR_CONFORMER_V1_PT_PATH.is_file()
+        or GUITAR_CONFORMER_V1_ONNX_PATH.is_file()
+    )
     v12_guitar_ready = _MODELS.get("guitar_v12_model") is not None or GUITAR_V12_CKPT_PATH.is_file()
     ready = (v12_drums_ready or (ONNX_PATH.is_file() and META_PATH.is_file())) and (
         UVR_HTDEMUCS_REPO.is_dir() or _MODELS["demucs"] is not None or _MODELS["studio_mode_ready"]
     )
-    guitar_ready = bool(v12_guitar_ready or (GUITAR_ONNX_PATH.is_file() and GUITAR_META_PATH.is_file()))
+    guitar_ready = bool(conformer_guitar_ready or v12_guitar_ready or (GUITAR_ONNX_PATH.is_file() and GUITAR_META_PATH.is_file()))
     guitar_model_desc = _active_guitar_model_desc()
     providers = _MODELS["providers"] or get_ort_providers()
     gpu_label = _MODELS.get("gpu_name") or get_torch_device()[1]
     if gpu_label == "CPU" and "DmlExecutionProvider" in providers:
         gpu_label = "AMD Radeon RX 6600 (DirectML)"
-    active_version = "V12" if (v12_drums_ready or v12_guitar_ready) else "V11"
+    active_version = "V12" if (v12_drums_ready or conformer_guitar_ready or v12_guitar_ready) else "V11"
     return {
         "ready": ready,
         "version": active_version,
         "drums_version": "V12" if v12_drums_ready else "V11",
-        "guitar_version": "V12" if v12_guitar_ready else "V10",
+        "guitar_version": "ConformerV1" if conformer_guitar_ready else ("V12" if v12_guitar_ready else "V10"),
         "mode": "cloud_quota" if _QUOTA.enabled else "local_unlimited",
         "quota": _QUOTA.snapshot(_client_ip(request)),
         "kofi_url": KOFI_URL,
@@ -997,6 +1037,7 @@ async def api_create(
                     guitar_v5_dec_sess=_MODELS["guitar_v5_dec_sess"],
                     guitar_ensemble_mode=WINNING_GUITAR_ENSEMBLE,
                     guitar_v12_model=_MODELS.get("guitar_v12_model"),
+                    guitar_conformer_v1=_MODELS.get("guitar_conformer_v1"),
                     fretformer_v2=_MODELS["fretformer_v2"],
                     bass_v1_sess=_MODELS["bass_v1_sess"],
                     on_progress=lambda stage, pct, msg: _set_job(

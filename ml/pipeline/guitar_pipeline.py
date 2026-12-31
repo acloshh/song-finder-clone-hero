@@ -50,6 +50,7 @@ V7_GUITAR_DECODER_CFG = {
     "use_mag_pitch_dir": True,
 }
 
+GUITAR_MODE_CONFORMER_V1 = "conformer_v1"
 GUITAR_MODE_V12_GEN = "v12_gen"
 LEGACY_GUITAR_MODES = ("v1234", "v1_v4", "v12346", "v146", "v12346_v5on", "v7_ens", "v8_ens", "v10_ens")
 V12_GEN_N_CANDIDATES = 8
@@ -324,16 +325,223 @@ def predict_guitar_v2_onnx(
     return out
 
 
-def resolve_guitar_mode(requested: str, v12_model_available: bool) -> str:
-    """``v12_gen`` when requested and a V12 model is loaded; otherwise warn and fall back to the deprecated flow."""
+def resolve_guitar_mode(
+    requested: str,
+    v12_model_available: bool,
+    conformer_v1_available: bool = False,
+) -> str:
+    """Resolve active guitar inference mode: prefer ``conformer_v1`` (GuitarWebGPU_V1), else ``v12_gen``, else legacy."""
+    if requested == GUITAR_MODE_CONFORMER_V1:
+        if conformer_v1_available:
+            return GUITAR_MODE_CONFORMER_V1
+        if v12_model_available:
+            log.warning("guitar conformer_v1 requested but checkpoint unavailable; falling back to v12_gen")
+            return GUITAR_MODE_V12_GEN
+        log.warning("guitar conformer_v1 requested but no checkpoint loaded; using deprecated v10_ens")
+        return "v10_ens"
     if requested == GUITAR_MODE_V12_GEN:
         if v12_model_available:
             return GUITAR_MODE_V12_GEN
         log.warning("guitar v12_gen requested but no guitar_transformer_v12 checkpoint is loaded; using deprecated v10_ens")
         return "v10_ens"
     if requested in LEGACY_GUITAR_MODES:
-        log.info("guitar mode %r is DEPRECATED (V12 uses %r)", requested, GUITAR_MODE_V12_GEN)
+        log.info("guitar mode %r is DEPRECATED (default uses %r)", requested, GUITAR_MODE_CONFORMER_V1)
     return requested
+
+
+class GuitarConformerV1Runner:
+    """Inference wrapper for GuitarWebGPU_V1 (GuitarConformerV6): supports PyTorch .pt (GPU/CPU) or ONNX .onnx."""
+
+    def __init__(
+        self,
+        *,
+        torch_model=None,
+        torch_device: str = "cpu",
+        onnx_sess: ort.InferenceSession | None = None,
+        onset_th: float = 0.55,
+        backend_label: str = "torch",
+    ):
+        self.torch_model = torch_model
+        self.torch_device = str(torch_device)
+        self.onnx_sess = onnx_sess
+        self.onset_th = float(onset_th)
+        self.backend_label = backend_label
+
+    def predict_probs(
+        self,
+        lead_mono: np.ndarray,
+        *,
+        seg_frames: int = 1024,
+        stride: int = 768,
+    ) -> np.ndarray:
+        """Compute 5-ch features on isolated guitar stem and run Hann-windowed overlap inference -> (T, 29)."""
+        from guitar_config import GUITAR_SAMPLE_RATE
+        from guitar_v4_features import compute_guitar_v4_features
+
+        mono = np.asarray(lead_mono, dtype=np.float32)
+        if mono.size < GUITAR_SAMPLE_RATE:
+            return np.zeros((0, 29), dtype=np.float32)
+        peak = float(np.max(np.abs(mono)))
+        if peak < 1e-3:
+            return np.zeros((0, 29), dtype=np.float32)
+        mono = (mono * (0.95 / peak)).astype(np.float32, copy=False)
+
+        f5 = compute_guitar_v4_features(mono, sr=GUITAR_SAMPLE_RATE)
+        total_t = int(f5.shape[1])
+        if total_t < 16:
+            return np.zeros((0, 29), dtype=np.float32)
+
+        out = np.zeros((total_t, 29), dtype=np.float32)
+        w_acc = np.zeros(total_t, dtype=np.float32)
+        win = np.maximum(np.hanning(seg_frames).astype(np.float32), 0.15)
+        starts = list(range(0, max(1, total_t - seg_frames + 1), stride))
+        if not starts or starts[-1] + seg_frames < total_t:
+            starts.append(max(0, total_t - seg_frames))
+
+        if self.torch_model is not None:
+            import torch
+
+            dev = torch.device(self.torch_device)
+            use_amp = dev.type == "cuda"
+            with torch.no_grad():
+                for st in starts:
+                    en = min(total_t, st + seg_frames)
+                    alen = en - st
+                    seg = f5[:, st:en, :]
+                    if alen < seg_frames:
+                        seg = np.pad(seg, ((0, 0), (0, seg_frames - alen), (0, 0)), mode="edge")
+                    x = torch.from_numpy(seg[None].astype(np.float32, copy=False)).to(dev)
+                    with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.float16):
+                        pr = self.torch_model(x)[0, :alen].float().cpu().numpy()
+                    out[st:en] += pr * win[:alen, None]
+                    w_acc[st:en] += win[:alen]
+        elif self.onnx_sess is not None:
+            for st in starts:
+                en = min(total_t, st + seg_frames)
+                alen = en - st
+                seg = f5[:, st:en, :]
+                if alen < seg_frames:
+                    seg = np.pad(seg, ((0, 0), (0, seg_frames - alen), (0, 0)), mode="edge")
+                pr = self.onnx_sess.run(["probs"], {"mel": seg[None].astype(np.float32, copy=False)})[0][0, :alen]
+                out[st:en] += pr * win[:alen, None]
+                w_acc[st:en] += win[:alen]
+        else:
+            return np.zeros((0, 29), dtype=np.float32)
+
+        return out / np.maximum(w_acc[:, None], 1e-6)
+
+
+def load_guitar_conformer_v1(
+    ckpt_path=None,
+    onnx_path=None,
+    *,
+    device: str = "cpu",
+    providers: list[str] | None = None,
+) -> GuitarConformerV1Runner | None:
+    """Load GuitarWebGPU_V1 from PyTorch .pt (preferred for ROCm/CUDA/CPU native speed) or ONNX fallback."""
+    from pathlib import Path
+    import sys
+
+    if ckpt_path is not None and Path(ckpt_path).is_file():
+        try:
+            import torch
+
+            ml_dir = Path(__file__).resolve().parent.parent
+            arch_dir = ml_dir / "archive"
+            for p in (str(ml_dir), str(arch_dir)):
+                if p not in sys.path:
+                    sys.path.insert(0, p)
+            from guitar_v6_model import GuitarConformerV6, GuitarConformerV6Inference
+
+            ck = torch.load(Path(ckpt_path), map_location="cpu", weights_only=False)
+            base = GuitarConformerV6()
+            base.load_state_dict(ck["model_state"])
+            mean_t = torch.as_tensor(ck["norm_mean"], dtype=torch.float32)
+            std_t = torch.as_tensor(ck["norm_std"], dtype=torch.float32)
+            dev = str(device or "cpu")
+            inf_model = GuitarConformerV6Inference(base, mean_t, std_t).to(dev).eval()
+            onset_th = float(ck.get("onset_th", 0.55))
+            return GuitarConformerV1Runner(
+                torch_model=inf_model,
+                torch_device=dev,
+                onset_th=onset_th,
+                backend_label=f"torch:{dev}",
+            )
+        except Exception as exc:
+            log.warning("GuitarConformerV1 PyTorch load failed (%s); trying ONNX fallback", exc)
+
+    if onnx_path is not None and Path(onnx_path).is_file():
+        try:
+            from v8_limits import make_safe_ort_session
+
+            sess = make_safe_ort_session(Path(onnx_path), providers=providers)
+            return GuitarConformerV1Runner(
+                onnx_sess=sess,
+                onset_th=0.55,
+                backend_label="onnx",
+            )
+        except Exception as exc:
+            log.warning("GuitarConformerV1 ONNX load failed: %s", exc)
+    return None
+
+
+def run_guitar_conformer_v1(
+    runner: GuitarConformerV1Runner,
+    lead_mono: np.ndarray,
+    *,
+    to_tick: Callable[[float], float],
+    to_sec: Callable[[float], float],
+    beats: list[float],
+    downbeat_tick: int,
+    duration: float,
+    sensitivity: int = 2,
+    res: int = RES,
+    repeating_sections: list[tuple[int, int, int]] | None = None,
+) -> tuple[list[dict], np.ndarray | None, np.ndarray | None, dict]:
+    """Run GuitarWebGPU_V1 (GuitarConformerV6) on isolated stem + Viterbi + riff-lock + ergonomics."""
+    from guitar_decoder import decode_guitar_v2_probs
+    from guitar_v10_hybrid import enforce_guitar_ergonomics_and_memory
+
+    probs = runner.predict_probs(lead_mono)
+    if len(probs) < 3:
+        return [], None, None, {"mode": GUITAR_MODE_CONFORMER_V1, "backend": runner.backend_label, "notes": 0}
+
+    mono = np.asarray(lead_mono, dtype=np.float32)
+    peak = float(np.max(np.abs(mono))) if mono.size else 0.0
+    if peak > 1e-6:
+        mono = (mono * (0.95 / peak)).astype(np.float32, copy=False)
+
+    notes = decode_guitar_v2_probs(
+        probs[:, :27],
+        to_tick=to_tick,
+        to_sec=to_sec,
+        guitar_mono=mono,
+        beats=beats,
+        downbeat_tick=downbeat_tick,
+        duration=duration,
+        sensitivity=sensitivity,
+        res=res,
+        onset_th=float(runner.onset_th),
+    )
+    if notes:
+        try:
+            notes = enforce_guitar_ergonomics_and_memory(
+                notes,
+                res=res,
+                downbeat_tick=downbeat_tick,
+                repeating_sections=repeating_sections,
+            )
+        except Exception as exc:
+            log.warning("GuitarConformerV1 ergonomics pass skipped: %s", exc)
+    hopo_probs = probs[:, 27].copy()
+    tap_probs = probs[:, 28].copy()
+    info = {
+        "mode": GUITAR_MODE_CONFORMER_V1,
+        "backend": runner.backend_label,
+        "onset_th": float(runner.onset_th),
+        "notes": len(notes),
+    }
+    return notes, hopo_probs, tap_probs, info
 
 
 def run_guitar_v12_gen(

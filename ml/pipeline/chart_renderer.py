@@ -46,8 +46,10 @@ from pipeline.drums_pipeline import (
     quantize_drum_hits,
 )
 from pipeline.guitar_pipeline import (
+    GUITAR_MODE_CONFORMER_V1,
     GUITAR_MODE_V12_GEN,
     resolve_guitar_mode,
+    run_guitar_conformer_v1,
     run_guitar_v12_gen,
     V7_GUITAR_DECODER_CFG,
     V8_YOURMT3_FUSE_WEIGHTS,
@@ -308,6 +310,7 @@ def process_audio_to_sng(
     guitar_v5_dec_sess: ort.InferenceSession | None = None,
     guitar_ensemble_mode: str = "v10_ens",
     guitar_v12_model: object | None = None,
+    guitar_conformer_v1: object | None = None,
     fretformer_v2: object | None = None,
     bass_v1_sess: ort.InferenceSession | None = None,
     use_neural_beats: bool = True,
@@ -595,10 +598,15 @@ def process_audio_to_sng(
     bp_notes = None
     ymt3_notes = None
     used_yourmt3 = False
-    active_guitar_mode = resolve_guitar_mode(guitar_ensemble_mode, guitar_v12_model is not None)
+    active_guitar_mode = resolve_guitar_mode(
+        guitar_ensemble_mode,
+        guitar_v12_model is not None,
+        conformer_v1_available=guitar_conformer_v1 is not None,
+    )
+    use_conformer_v1 = active_guitar_mode == GUITAR_MODE_CONFORMER_V1
     use_v12_gen = active_guitar_mode == GUITAR_MODE_V12_GEN
     guitar_v12_info: dict = {}
-    if want_guitar and lead_stereo is not None:
+    if want_guitar and lead_stereo is not None and not use_conformer_v1:
         bp_raw = None
         if use_basic_pitch and not use_v12_gen:
             try:
@@ -650,7 +658,31 @@ def process_audio_to_sng(
     g_hopo_probs = None
     g_tap_probs = None
     g_probs_27 = None
-    if want_guitar and lead_stereo is not None and use_v12_gen:
+    if want_guitar and lead_stereo is not None and use_conformer_v1:
+        say("guitar", 74, "Generando Guitarra Neuronal Conformer sobre stem aislado...")
+        try:
+            guitar_notes, g_hopo_probs, g_tap_probs, guitar_v12_info = run_guitar_conformer_v1(
+                guitar_conformer_v1,
+                lead_mono,
+                to_tick=to_tick,
+                to_sec=to_sec,
+                beats=beats,
+                downbeat_tick=downbeat_tick,
+                duration=duration,
+                sensitivity=sensitivity,
+                res=RES,
+                repeating_sections=repeating_secs,
+            )
+            guitar_mode = GUITAR_MODE_CONFORMER_V1
+            used_guitar_ai = bool(guitar_notes)
+        except Exception as exc:
+            log.warning("Chart pipeline fallback triggered (%s): %s", "guitar_conformer_v1", exc)
+            guitar_notes = []
+        if not guitar_notes:
+            say("guitar", 76, "Analizando pista aislada de guitarra/otros...")
+            guitar_notes = build_guitar_from_other_stem(lead_mono, to_tick, duration, sensitivity=sensitivity, res=RES)
+            guitar_mode = "heuristic_fallback"
+    elif want_guitar and lead_stereo is not None and use_v12_gen:
         # FASE 4 clean flow: Transformer over the Beat This! grid + Best-of-N verifier. No guitar_v1..v7 / CQT / riff-lock.
         say("guitar", 74, "Generando Guitarra V12 (Transformer sobre grilla + Best-of-N=8 con verificador)...")
         try:
@@ -1205,6 +1237,7 @@ def process_audio_to_sng(
     }
     d_tag = _d_tags.get(active_drums_mode, "Pro Drums + DrumSep" if drumsep_used else "Pro Drums")
     _g_tags = {
+        "conformer_v1": "Guitar IA Conformer (Isolated Stem)",
         "v12_gen": "Guitar IA V12 (Transformer + YourMT3+)" if used_yourmt3 else "Guitar IA V12 (Transformer)",
         "ensemble_v10": "Guitar IA V10 (Split-Heads + YourMT3+ + Fretformer 2)",
         "ensemble_v8": "Guitar IA V8 (Split-Heads + YourMT3+)" if used_yourmt3 else "Guitar IA V8 (Split-Heads)",
