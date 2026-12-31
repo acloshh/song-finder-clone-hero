@@ -837,6 +837,7 @@ def inject_pro_drums_into_song_dir(
     save_drums_stem: bool = False,
     output_mode: str = "zip_full",
     folder_label: str | None = None,
+    ai_engine: str = "ch_local",
     on_progress: Callable[[str, int, str], None] | None = None,
     dry_run_probs: np.ndarray | None = None,
 ) -> tuple[bytes, str, str, dict[str, Any]]:
@@ -845,6 +846,20 @@ def inject_pro_drums_into_song_dir(
     def _prog(stage: str, pct: int, msg: str) -> None:
         if on_progress is not None:
             on_progress(stage, pct, msg)
+
+    req_engine = str(ai_engine or "ch_local").strip().lower()
+    if req_engine not in ("fusion", "fretformer3", "ch_local"):
+        req_engine = "ch_local"
+    if req_engine in ("fusion", "fretformer3"):
+        try:
+            from fretformer_v3 import is_fretformer_v3_available
+
+            if not is_fretformer_v3_available():
+                req_engine = "ch_local"
+        except Exception:
+            req_engine = "ch_local"
+    use_f3_only = req_engine == "fretformer3"
+    use_f3_fusion = req_engine == "fusion"
 
     info = classify_community_song_files(song_dir)
     if not info["mix_audio"]:
@@ -873,17 +888,25 @@ def inject_pro_drums_into_song_dir(
     if from_stems:
         drums_stereo = _decode_and_sum_audio(info["drum_audio"], target_sr=SAMPLE_RATE)
         duration = drums_stereo.shape[1] / float(SAMPLE_RATE)
+        if use_f3_only or use_f3_fusion:
+            try:
+                mix_stereo = _decode_and_sum_audio(info["mix_audio"], target_sr=SAMPLE_RATE)
+            except Exception:
+                mix_stereo = drums_stereo
     else:
         mix_stereo = _decode_and_sum_audio(info["mix_audio"], target_sr=SAMPLE_RATE)
         duration = mix_stereo.shape[1] / float(SAMPLE_RATE)
-        _prog("separating", 30, "Separando pistas de batería y bajo con IA..." if add_bass else "Separando pista de batería con IA...")
-        if separate_stems_fn is not None:
-            stems_out = separate_stems_fn(mix_stereo)
-            drums_stereo = stems_out["drums"]
-            if bass_stereo is None and "bass" in stems_out:
-                bass_stereo = stems_out["bass"]
+        if use_f3_only and not save_drums_stem:
+            drums_stereo = mix_stereo
         else:
-            drums_stereo = separate_drums_fn(mix_stereo)
+            _prog("separating", 30, "Separando pistas de batería y bajo con IA..." if add_bass else "Separando pista de batería con IA...")
+            if separate_stems_fn is not None:
+                stems_out = separate_stems_fn(mix_stereo)
+                drums_stereo = stems_out["drums"]
+                if bass_stereo is None and "bass" in stems_out:
+                    bass_stereo = stems_out["bass"]
+            else:
+                drums_stereo = separate_drums_fn(mix_stereo)
 
     # 1. Build exact tempo converters from existing notes.mid or notes.chart (zero BPM drift!)
     tempo_source = "midi"
@@ -935,56 +958,125 @@ def inject_pro_drums_into_song_dir(
         )
         tempo_source = "auto_beats"
 
-    # 2. Run Pro Drums V11 / V12 inference
-    _prog("inferring", 60, "Transcribiendo Pro Drums V11/V12 (ConformerV11 + DrumSep + RefinerV11)...")
+    # 2. Run Pro Drums inference (CH AI native / Fretformer 3 / Fusion locked to community tempo map)
+    need_new_bass = bool(add_bass) and not (_has_bass_in_midi(mid_obj) or _has_bass_in_chart(chart_path))
+    f3_comm_res: dict[str, Any] | None = None
+    if (use_f3_only or use_f3_fusion) and dry_run_probs is None:
+        try:
+            from fretformer_v3 import run_fretformer_v3
+
+            # Build exact community beat timestamps from to_sec (skipping any negative ticks from negative delay)
+            first_b = 0
+            while first_b < 200 and float(to_sec(first_b * RES)) < -0.005:
+                first_b += 1
+            chart_beats: list[float] = []
+            b_idx = first_b
+            while len(chart_beats) < 4096:
+                tb = max(0.0, float(to_sec(b_idx * RES)))
+                if chart_beats and tb <= chart_beats[-1] + 0.01:
+                    tb = chart_beats[-1] + 0.05
+                chart_beats.append(tb)
+                if tb > duration + 1.5:
+                    break
+                b_idx += 1
+            f3_insts = ["drums"] + (["bass"] if need_new_bass else [])
+            f3_audio = mix_stereo if mix_stereo is not None else drums_stereo
+            _prog("inferring", 52, "Transcribiendo con Fretformer 3 alineado al tempo original...")
+            f3_comm_res = run_fretformer_v3(
+                f3_audio,
+                sr=SAMPLE_RATE,
+                instruments=f3_insts,
+                beats=chart_beats,
+                bpm=float(med_bpm),
+                resolution=RES,
+                difficulty="expert",
+                style="standard",
+                device="auto",
+                title=song_name,
+                artist=song_artist,
+                on_progress=lambda st, pc, msg: _prog(st, 52 + int(round(pc * 0.28)), msg),
+            )
+            # Shift ticks if first_b > 0
+            if first_b > 0 and f3_comm_res:
+                shift_tk = first_b * RES
+                if f3_comm_res.get("drums") and f3_comm_res["drums"].get("drum_notes"):
+                    f3_comm_res["drums"]["drum_notes"] = [
+                        (int(tk) + shift_tk, ln, cym) for tk, ln, cym in f3_comm_res["drums"]["drum_notes"]
+                    ]
+                if f3_comm_res.get("bass") and f3_comm_res["bass"].get("notes"):
+                    for bn in f3_comm_res["bass"]["notes"]:
+                        bn["tick"] = int(bn["tick"]) + shift_tk
+        except Exception as exc:
+            log.warning("Fretformer 3 community inject fallback to CH local: %s", exc)
+            f3_comm_res = None
+            if use_f3_only:
+                use_f3_only = False
+                if (not from_stems) and mix_stereo is not None and drums_stereo is mix_stereo:
+                    drums_stereo = separate_drums_fn(mix_stereo)
+
     drum_extras: dict[str, Any] = {}
-    if dry_run_probs is not None:
-        probs = dry_run_probs
-        active_thresholds = [0.5] * 8
-        active_d_mode = "v11_ens"
+    probs: np.ndarray | None = None
+    if use_f3_only and f3_comm_res and (f3_comm_res.get("drums") or {}).get("drum_notes"):
+        expert_q = list(f3_comm_res["drums"]["drum_notes"])
+        active_d_mode = "fretformer_v3"
     else:
-        probs, active_thresholds, _, active_d_mode = infer_pro_drums_probs(
-            drums_stereo,
-            models_ctx["sess"],
-            models_ctx["meta"],
-            drums_v4_sess=models_ctx.get("drums_v4_sess"),
-            drums_v4_meta=models_ctx.get("drums_v4_meta"),
-            drums_v5_sess=models_ctx.get("drums_v5_sess"),
-            drums_v5_meta=models_ctx.get("drums_v5_meta"),
-            drums_v7_sess=models_ctx.get("drums_v7_sess"),
-            drums_v7_meta=models_ctx.get("drums_v7_meta"),
-            drums_v8_sess=models_ctx.get("drums_v8_sess"),
-            drums_v8_meta=models_ctx.get("drums_v8_meta"),
-            tom_cqt_sess=models_ctx.get("tom_cqt_sess"),
-            drum_refiner_v10_sess=models_ctx.get("drum_refiner_v10_sess"),
-            drum_refiner_v11_sess=models_ctx.get("drum_refiner_v11_sess"),
-            use_drumsep=bool(models_ctx.get("drumsep_ready")),
-            use_strum_drums=bool(models_ctx.get("strum_drums_ready")),
-            use_conformer_v11=bool(models_ctx.get("drums_conformer_v11_ready")),
-            strum_device=models_ctx.get("torch_device") or "cpu",
-            drums_mode=models_ctx.get("drums_mode", "v11_ens"),
-            extras_out=drum_extras,
-        )
+        _prog("inferring", 62, "Transcribiendo Pro Drums IA (Conformer + DrumSep + Refiner)...")
+        if dry_run_probs is not None:
+            probs = dry_run_probs
+            active_thresholds = [0.5] * 8
+            active_d_mode = "v11_ens"
+        else:
+            probs, active_thresholds, _, active_d_mode = infer_pro_drums_probs(
+                drums_stereo,
+                models_ctx["sess"],
+                models_ctx["meta"],
+                drums_v4_sess=models_ctx.get("drums_v4_sess"),
+                drums_v4_meta=models_ctx.get("drums_v4_meta"),
+                drums_v5_sess=models_ctx.get("drums_v5_sess"),
+                drums_v5_meta=models_ctx.get("drums_v5_meta"),
+                drums_v7_sess=models_ctx.get("drums_v7_sess"),
+                drums_v7_meta=models_ctx.get("drums_v7_meta"),
+                drums_v8_sess=models_ctx.get("drums_v8_sess"),
+                drums_v8_meta=models_ctx.get("drums_v8_meta"),
+                tom_cqt_sess=models_ctx.get("tom_cqt_sess"),
+                drum_refiner_v10_sess=models_ctx.get("drum_refiner_v10_sess"),
+                drum_refiner_v11_sess=models_ctx.get("drum_refiner_v11_sess"),
+                use_drumsep=bool(models_ctx.get("drumsep_ready")),
+                use_strum_drums=bool(models_ctx.get("strum_drums_ready")),
+                use_conformer_v11=bool(models_ctx.get("drums_conformer_v11_ready")),
+                strum_device=models_ctx.get("torch_device") or "cpu",
+                drums_mode=models_ctx.get("drums_mode", "v11_ens"),
+                extras_out=drum_extras,
+            )
 
-    _prog("quantizing", 82, "Cuantizando al SyncTrack original con corrección anti-flam y EMHX...")
-    if active_d_mode in ("v7_ens", "v8_ens", "v10_ens", "v11_ens", "v12_clean"):
-        hits = probs_to_hits(
-            probs,
-            active_thresholds,
-            sensitivity=int(sensitivity),
-            drumsep_envs=drum_extras.get("ds_envs"),
-            bpm=med_bpm,
-            **get_drum_decoder_cfg(active_d_mode),
-        )
-    else:
-        hits = probs_to_hits(probs, active_thresholds, sensitivity=int(sensitivity), bpm=med_bpm)
+        if use_f3_fusion and f3_comm_res and (f3_comm_res.get("drums") or {}).get("class_times"):
+            try:
+                from fretformer_v3 import fuse_drums_v12_probs_with_f3
 
-    if not hits:
-        raise RuntimeError("No se detectaron golpes de batería en este audio.")
+                probs = fuse_drums_v12_probs_with_f3(probs, f3_comm_res["drums"]["class_times"], fps=FPS)
+                active_d_mode = "fusion_v12_f3"
+            except Exception as exc:
+                log.warning("Community drums F3 fusion skipped: %s", exc)
 
-    expert_q = quantize_drum_hits(hits, to_tick=to_tick, res=RES, to_sec=to_sec)
-    if not expert_q:
-        raise RuntimeError("La cuantización de Pro Drums quedó vacía.")
+        _prog("quantizing", 82, "Cuantizando al SyncTrack original con corrección anti-flam y EMHX...")
+        if active_d_mode in ("v7_ens", "v8_ens", "v10_ens", "v11_ens", "v12_clean", "fusion_v12_f3"):
+            hits = probs_to_hits(
+                probs,
+                active_thresholds,
+                sensitivity=int(sensitivity),
+                drumsep_envs=drum_extras.get("ds_envs"),
+                bpm=med_bpm,
+                **get_drum_decoder_cfg("v12_clean" if active_d_mode == "fusion_v12_f3" else active_d_mode),
+            )
+        else:
+            hits = probs_to_hits(probs, active_thresholds, sensitivity=int(sensitivity), bpm=med_bpm)
+
+        if not hits:
+            raise RuntimeError("No se detectaron golpes de batería en este audio.")
+
+        expert_q = quantize_drum_hits(hits, to_tick=to_tick, res=RES, to_sec=to_sec)
+        if not expert_q:
+            raise RuntimeError("La cuantización de Pro Drums quedó vacía.")
 
     if include_emhx:
         drum_diffs = downchart_pro_drums(expert_q, res=RES)
@@ -1004,39 +1096,52 @@ def inject_pro_drums_into_song_dir(
     bass_emhx_added: list[str] = []
     bass_emhx_counts: dict[str, int] = {}
 
-    need_new_bass = bool(add_bass) and not (_has_bass_in_midi(mid_obj) or _has_bass_in_chart(chart_path))
     bass_diffs_new: dict[str, list[dict]] | None = None
     sp_bass_new: list[tuple[int, int]] = []
     if need_new_bass:
-        if bass_stereo is None and separate_stems_fn is not None:
-            try:
-                if mix_stereo is None:
-                    mix_stereo = _decode_and_sum_audio(info["mix_audio"], target_sr=SAMPLE_RATE)
-                _prog("bass_sep", 83, "Separando pista de bajo con IA...")
-                stems_b = separate_stems_fn(mix_stereo)
-                bass_stereo = stems_b.get("bass")
-            except Exception as exc:
-                log.warning("Community Bass separation skipped: %s", exc)
-        if bass_stereo is not None:
-            _prog("bass", 85, "Transcribiendo Bajo IA (EMHX)...")
-            expert_bass, bass_mode = _transcribe_community_bass(
-                bass_stereo,
-                bass_v1_sess=models_ctx.get("bass_v1_sess"),
-                to_tick=to_tick,
-                to_sec=to_sec,
-                med_bpm=med_bpm,
-                duration=duration,
-                drum_probs=probs,
-                sensitivity=int(sensitivity),
+        f3_comm_bass = (f3_comm_res or {}).get("bass") if (use_f3_only or use_f3_fusion) else None
+        if f3_comm_bass and f3_comm_bass.get("notes"):
+            expert_bass = list(f3_comm_bass["notes"])
+            bass_mode = "fretformer_v3"
+            if include_emhx:
+                bass_diffs_new = downchart_guitar_or_bass(expert_bass, bpm=float(med_bpm), downbeat_tick=0, res=RES, is_bass=True)
+            else:
+                bass_diffs_new = {"expert": expert_bass}
+            sp_bass_new = list(f3_comm_bass.get("star_power") or []) or generate_star_power_phrases(
+                [int(n["tick"]) for n in expert_bass], total_bars, res=RES
             )
-            if expert_bass:
-                if include_emhx:
-                    bass_diffs_new = downchart_guitar_or_bass(expert_bass, bpm=float(med_bpm), downbeat_tick=0, res=RES, is_bass=True)
-                else:
-                    bass_diffs_new = {"expert": expert_bass}
-                sp_bass_new = generate_star_power_phrases([int(n["tick"]) for n in expert_bass], total_bars, res=RES)
-                bass_added = True
-                bass_notes_cnt = len(expert_bass)
+            bass_added = True
+            bass_notes_cnt = len(expert_bass)
+        else:
+            if bass_stereo is None and separate_stems_fn is not None:
+                try:
+                    if mix_stereo is None:
+                        mix_stereo = _decode_and_sum_audio(info["mix_audio"], target_sr=SAMPLE_RATE)
+                    _prog("bass_sep", 83, "Separando pista de bajo con IA...")
+                    stems_b = separate_stems_fn(mix_stereo)
+                    bass_stereo = stems_b.get("bass")
+                except Exception as exc:
+                    log.warning("Community Bass separation skipped: %s", exc)
+            if bass_stereo is not None:
+                _prog("bass", 85, "Transcribiendo Bajo IA (EMHX)...")
+                expert_bass, bass_mode = _transcribe_community_bass(
+                    bass_stereo,
+                    bass_v1_sess=models_ctx.get("bass_v1_sess"),
+                    to_tick=to_tick,
+                    to_sec=to_sec,
+                    med_bpm=med_bpm,
+                    duration=duration,
+                    drum_probs=probs if probs is not None else np.zeros((max(1, int(round(duration * FPS))), 8), dtype=np.float32),
+                    sensitivity=int(sensitivity),
+                )
+                if expert_bass:
+                    if include_emhx:
+                        bass_diffs_new = downchart_guitar_or_bass(expert_bass, bpm=float(med_bpm), downbeat_tick=0, res=RES, is_bass=True)
+                    else:
+                        bass_diffs_new = {"expert": expert_bass}
+                    sp_bass_new = generate_star_power_phrases([int(n["tick"]) for n in expert_bass], total_bars, res=RES)
+                    bass_added = True
+                    bass_notes_cnt = len(expert_bass)
 
     if midi_path is not None and mid_obj is not None:
         if guitar_emhx:

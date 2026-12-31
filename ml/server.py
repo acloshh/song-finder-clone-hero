@@ -887,11 +887,19 @@ def ai_status(request: Request):
     if gpu_label == "CPU" and "DmlExecutionProvider" in providers:
         gpu_label = "AMD Radeon RX 6600 (DirectML)"
     active_version = "V12" if (v12_drums_ready or ff2_guitar_ready or conformer_guitar_ready or v12_guitar_ready) else "V11"
+    try:
+        from fretformer_v3 import get_fretformer_v3_status
+
+        f3_status = get_fretformer_v3_status()
+    except Exception:
+        f3_status = {"available": False}
     return {
         "ready": ready,
         "version": active_version,
         "drums_version": "V12" if v12_drums_ready else "V11",
-        "guitar_version": "Fretformer2" if ff2_guitar_ready else ("ConformerV1" if conformer_guitar_ready else ("V12" if v12_guitar_ready else "V10")),
+        "guitar_version": "Fretformer3" if f3_status.get("guitar") else ("Fretformer2" if ff2_guitar_ready else ("ConformerV1" if conformer_guitar_ready else ("V12" if v12_guitar_ready else "V10"))),
+        "fretformer_v3": f3_status,
+        "engines": ["fusion", "fretformer3", "ch_local"] if f3_status.get("available") else ["ch_local"],
         "mode": "cloud_quota" if _QUOTA.enabled else "local_unlimited",
         "quota": _QUOTA.snapshot(_client_ip(request)),
         "kofi_url": KOFI_URL,
@@ -939,6 +947,7 @@ async def api_create(
     include_stems: bool = Form(True),
     studio_mode: bool = Form(False),
     fast_mode: bool = Form(False),
+    ai_engine: str = Form("fusion"),
     bpm: str = Form(""),
 ):
     _cleanup_old_jobs()
@@ -1023,6 +1032,7 @@ async def api_create(
                     include_stems=include_stems,
                     studio_mode=studio_mode,
                     fast_mode=fast_mode,
+                    ai_engine=ai_engine,
                     demucs_device=_MODELS.get("torch_device") or get_torch_device_str(),
                     bpm_override=bpm_override,
                     guitar_sess=_MODELS["guitar_sess"],
@@ -1263,6 +1273,7 @@ async def api_inject_drums(
     save_drums_stem: bool = Form(False),
     output_mode: str = Form("zip_full"),
     folder_label: str = Form(""),
+    ai_engine: str = Form("fusion"),
 ):
     """Inject Pro Drums V11/V12 into an uploaded community Clone Hero song folder (song.ogg + song.ini + notes.chart/mid)."""
     _cleanup_old_jobs()
@@ -1405,6 +1416,7 @@ async def api_inject_drums(
                 save_drums_stem=save_drums_stem,
                 output_mode=output_mode,
                 folder_label=folder_label or None,
+                ai_engine=ai_engine,
                 on_progress=lambda st, pc, msg: _set_job(job_id, status="running", stage=st, pct=pc, message=msg),
             )
             _set_job(

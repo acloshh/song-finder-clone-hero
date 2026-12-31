@@ -109,6 +109,7 @@ Training neural chart models and keeping free cloud inference online takes real 
 ## 🙏 Credits & Fork Attribution
 
 - **Original Upstream Project:** Forked from **[CH Buscador (`alejandrocastellanos/song-finder-clone-hero`)](https://github.com/alejandrocastellanos/song-finder-clone-hero)** by **Alejandro Castellanos**, which created the original Chorus Encore web search, `.sng` handling, browser downcharter foundation, packs, and highway preview.
+- **Built with Autochart:** Local **Fretformer 3** (`Guitar`, `Pro Drums`, `Bass`, `Melsplit`, `md-beat-1`) integration powered by **[Autochart (`dvar0/autochart`)](https://github.com/dvar0/autochart)** and **[Dvaro/fretformer-3](https://huggingface.co/Dvaro/fretformer-3)** (non-commercial, **Fretformer 3 Model License 1.0** — see `ml/vendor/autochart/LICENSE-MODELS.md` and `NOTICE`).
 - **CH AI Studio (Neural Pro Drums, Guitar & Bass AI Engine, Community Drums & Bass Injector, EMHX Calibration, Studio UI, EN/ES i18n & Cloud/Local Server):** Built and trained by **[acloshh](https://github.com/acloshh)**.
 - **Song Database & Search API:** [Chorus Encore](https://www.enchor.us) and all community charters (original charter credits are always preserved).
 - **Audio Separation & Beat Tracking:** [audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer-SW & MDX23C-DrumSep), [Demucs](https://github.com/facebookresearch/demucs), and [Beat This!](https://github.com/CPJKU/beat_this).

@@ -665,10 +665,16 @@
         <label class="chk"><input type="checkbox" id="acBass" checked> <span data-i18n="ac_bass">🎸 Bajo</span></label>
       </div>
       <div class="row hidden" id="acAiOpts" style="margin-top:10px">
+        <select id="acEngine" class="hidden" title="Motor de generación IA">
+          <option value="fusion" data-i18n="eng_fusion">⚡ Fusión (Fretformer 3 + CH AI)</option>
+          <option value="fretformer3" data-i18n="eng_f3">🎸 Fretformer 3 (Autochart)</option>
+          <option value="ch_local" data-i18n="eng_ch">🧠 CH AI Studio (Modelos Propios)</option>
+        </select>
         <label class="chk" id="acUseAiWrap"><input type="checkbox" id="acUseAi" checked> <span>🧠 Motor IA (Pro Drums + Guitarra + Bajo)</span></label>
         <label class="chk" id="acStemsWrap"><input type="checkbox" id="acStems" checked> <span data-i18n="ac_stems">🎚 Pistas separadas (.ogg)</span></label>
         <label class="chk hidden" id="acStudioWrap"><input type="checkbox" id="acStudio"> <span data-i18n="ac_studio">🎛 Modo Estudio</span></label>
         <input type="number" id="acBpm" data-i18n-ph="ac_bpm" placeholder="BPM auto (opcional)" min="40" max="300" step="0.1" style="width:165px;padding:7px 10px">
+        <a id="acAutochartCredit" class="chip hidden" href="https://github.com/dvar0/autochart" target="_blank" rel="noopener" style="font-size:11.5px;text-decoration:none;opacity:.88">Built with Autochart</a>
       </div>
       <div class="row" style="margin-top:10px">
         <label class="chk"><input type="checkbox" id="acLyrics" checked> <span data-i18n="ac_lyrics">🎤 Letra</span></label>
@@ -726,6 +732,11 @@
         <div id="cdFileList" class="sub" style="margin:7px 0 0;font-size:12.5px"></div>
       </div>
       <div class="row" style="margin-top:12px">
+        <select id="cdEngine" class="hidden" title="Motor de generación IA">
+          <option value="fusion" data-i18n="eng_fusion">⚡ Fusión (Fretformer 3 + CH AI)</option>
+          <option value="fretformer3" data-i18n="eng_f3">🎸 Fretformer 3 (Autochart)</option>
+          <option value="ch_local" data-i18n="eng_ch">🧠 CH AI Studio (Modelos Propios)</option>
+        </select>
         <select id="cdOutputMode">
           <option value="zip_full" data-i18n="cd_out_full">📦 Carpeta completa (.zip)</option>
           <option value="zip_patch" data-i18n="cd_out_patch">📄 Solo parche (.zip)</option>
@@ -905,6 +916,8 @@ print('V12 models ready!')"</pre>
     <a href="#local" id="footLocalLink" data-i18n="foot_local">💻 Motor Local</a>
     <span>·</span>
     <a href="https://www.enchor.us" target="_blank" rel="noopener">Chorus Encore</a>
+    <span>·</span>
+    <a href="https://github.com/dvar0/autochart" target="_blank" rel="noopener">Built with Autochart</a>
   </div>
   <div data-i18n="foot_sub">Charts comunitarios vía Chorus Encore · Motor IA por acloshh · Open Source MIT</div>
 </footer>

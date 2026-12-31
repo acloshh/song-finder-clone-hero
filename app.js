@@ -168,6 +168,9 @@ function renderWebGpuState(wg) {
   $('#acStemsWrap')?.classList.add('hidden');
   $('#acStudioWrap')?.classList.add('hidden');
   $('#cdSaveStemWrap')?.classList.add('hidden');
+  $('#acEngine')?.classList.add('hidden');
+  $('#cdEngine')?.classList.add('hidden');
+  $('#acAutochartCredit')?.classList.add('hidden');
   const useAiWrap = $('#acUseAiWrap');
   if (useAiWrap) {
     const inp = useAiWrap.querySelector('#acUseAi');
@@ -208,6 +211,9 @@ function renderOfflineAiState() {
     cdBanner.classList.remove('hidden');
   }
   $('#acAiOpts')?.classList.add('hidden');
+  $('#acEngine')?.classList.add('hidden');
+  $('#cdEngine')?.classList.add('hidden');
+  $('#acAutochartCredit')?.classList.add('hidden');
   if ($('#acModeBadge')) { $('#acModeBadge').textContent = tr('ac_mode_browser'); $('#acModeBadge').classList.remove('hidden'); }
   if ($('#addDrumsLabel')) $('#addDrumsLabel').textContent = tr('prefs_drums');
 }
@@ -258,6 +264,17 @@ function renderAiStatusUi(info) {
   $('#acAiOpts')?.classList.remove('hidden');
   $('#acStemsWrap')?.classList.remove('hidden');
   $('#cdSaveStemWrap')?.classList.remove('hidden');
+  const hasF3 = !!(info.fretformer_v3 && info.fretformer_v3.available);
+  const savedEng = store.get('ai-engine', 'fusion');
+  const validEng = ['fusion', 'fretformer3', 'ch_local'].includes(savedEng) ? savedEng : 'fusion';
+  for (const selId of ['#acEngine', '#cdEngine']) {
+    const sel = $(selId);
+    if (sel) {
+      sel.classList.toggle('hidden', !hasF3);
+      if (hasF3) sel.value = validEng;
+    }
+  }
+  $('#acAutochartCredit')?.classList.toggle('hidden', !hasF3);
   if ($('#acStudioWrap')) $('#acStudioWrap').classList.toggle('hidden', !info.studio_mode_ready);
   const useAiWrap = $('#acUseAiWrap');
   if (useAiWrap) {
@@ -999,6 +1016,8 @@ async function createFromAudio() {
       fd.append('bass', (!$('#acBass') || $('#acBass').checked) ? 'true' : 'false');
       fd.append('include_stems', (!$('#acStems') || $('#acStems').checked) ? 'true' : 'false');
       fd.append('studio_mode', ($('#acStudio') && $('#acStudio').checked) ? 'true' : 'false');
+      const acEng = ($('#acEngine') && !$('#acEngine').classList.contains('hidden')) ? $('#acEngine').value : 'ch_local';
+      fd.append('ai_engine', acEng);
       if ($('#acBpm')?.value.trim()) fd.append('bpm', $('#acBpm').value.trim());
       const { data, summary } = await runAiJob('/api/ai/create', fd, (text, f) => {
         $('#acProgText').textContent = text;
@@ -1367,6 +1386,8 @@ async function runCommunityDrumsInject() {
       fd.append('save_drums_stem', $('#cdSaveStem').checked ? 'true' : 'false');
       fd.append('output_mode', outputMode);
       fd.append('folder_label', cdFolderLabel || '');
+      const cdEng = ($('#cdEngine') && !$('#cdEngine').classList.contains('hidden')) ? $('#cdEngine').value : 'ch_local';
+      fd.append('ai_engine', cdEng);
       const res = await runAiJob('/api/ai/inject-drums', fd, (text, f) => {
         $('#cdProgText').textContent = text;
         $('#cdProgBar').style.width = Math.round(f * 100) + '%';
@@ -1697,6 +1718,14 @@ $('#cdDrop').addEventListener('drop', async e => {
   await setCommunityFiles(files);
 });
 $('#cdGo').onclick = runCommunityDrumsInject;
+for (const selId of ['#acEngine', '#cdEngine']) {
+  $(selId)?.addEventListener('change', e => {
+    const val = e.target.value;
+    store.set('ai-engine', val);
+    if ($('#acEngine') && $('#acEngine').value !== val) $('#acEngine').value = val;
+    if ($('#cdEngine') && $('#cdEngine').value !== val) $('#cdEngine').value = val;
+  });
+}
 $('#cdGuitarEmhx')?.addEventListener('change', () => { if (cdFiles.length) setCommunityFiles(cdFiles); });
 $('#cdAddBass')?.addEventListener('change', () => { if (cdFiles.length) setCommunityFiles(cdFiles); });
 $('#cmpCloudBox')?.addEventListener('keydown', e => {

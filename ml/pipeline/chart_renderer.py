@@ -9,7 +9,7 @@ import numpy as np
 import onnxruntime as ort
 import torch
 
-from config import FPS, SAMPLE_RATE
+from config import FPS, NUM_CLASSES, SAMPLE_RATE
 from guitar_decoder import (
     decode_guitar_ensemble_probs,
     decode_guitar_probs,
@@ -327,12 +327,30 @@ def process_audio_to_sng(
     use_vocal_preclean: bool = True,
     studio_mode: bool = False,
     fast_mode: bool = False,
+    ai_engine: str = "ch_local",
     on_progress: Callable[[str, int, str], None] | None = None,
 ) -> tuple[bytes, dict]:
-    """Full V10 pipeline: LUFS -> BS-Roformer-SW + Mel-Band -> Pro Drums V10 (V8+STRUM+TomCQT+RefinerV10) -> Guitar V10 (V8+YourMT3+Fretformer2) -> Bass v1 -> 12-track EMHX .sng."""
+    """Full pipeline supporting 'fusion' (Fretformer 3 + CH AI), 'fretformer3' (Autochart), and 'ch_local' (CH AI native)."""
     from device_utils import supports_complex_gpu
 
     say = on_progress or (lambda stage, pct, msg: None)
+
+    req_engine = str(ai_engine or "ch_local").strip().lower()
+    if req_engine not in ("fusion", "fretformer3", "ch_local"):
+        req_engine = "ch_local"
+    f3_available = False
+    if req_engine in ("fusion", "fretformer3"):
+        try:
+            from fretformer_v3 import is_fretformer_v3_available
+
+            f3_available = bool(is_fretformer_v3_available())
+        except Exception:
+            f3_available = False
+        if not f3_available:
+            log.warning("Fretformer 3 requested (%s) but unavailable; falling back to ch_local", req_engine)
+            req_engine = "ch_local"
+    use_f3_only = req_engine == "fretformer3"
+    use_f3_fusion = req_engine == "fusion"
 
     say("decoding", 6, "Decodificando y normalizando audio (LUFS)...")
     stereo_raw = decode_audio_ffmpeg(audio_path, target_sr=SAMPLE_RATE)
@@ -346,12 +364,13 @@ def process_audio_to_sng(
     vocal_precleaned = False
     used_roformer = False
     used_mel_guitar = False
-    want_roformer = bool(studio_mode or supports_complex_gpu())
+    need_audio_stems = (not use_f3_only) or bool(include_stems)
+    want_roformer = bool(need_audio_stems and (studio_mode or supports_complex_gpu()))
     if want_roformer:
         try:
             from pro_separator import separate_roformer_6s, unload_separator_models
 
-            say("separating", 15, "Separando 6 pistas en GPU con BS-Roformer-SW (V8)...")
+            say("separating", 15, "Separando 6 pistas en GPU con BS-Roformer-SW...")
             stems = separate_roformer_6s(stereo, sr=SAMPLE_RATE, fast_mode=fast_mode)
             unload_separator_models()
             if stems is not None:
@@ -361,7 +380,7 @@ def process_audio_to_sng(
             stems = None
 
     has_6s = ("guitar" in getattr(demucs_model, "sources", [])) or used_roformer
-    if stems is None:
+    if need_audio_stems and stems is None:
         sep_input = stereo
         vocals_mdx = None
         if use_vocal_preclean:
@@ -397,12 +416,12 @@ def process_audio_to_sng(
         if vocals_mdx is not None:
             stems["vocals"] = (vocals_mdx + stems.get("vocals", np.zeros_like(vocals_mdx))).astype(np.float32)
 
-    drums_stereo = stems["drums"]
+    drums_stereo = stems["drums"] if stems is not None else stereo
     drums_mono = drums_stereo.mean(axis=0).astype(np.float32)
-    bass_stereo = stems.get("bass")
+    bass_stereo = stems.get("bass") if stems is not None else None
 
     lead_stereo = None
-    if want_guitar and use_mel_guitar and used_roformer:
+    if want_guitar and use_mel_guitar and used_roformer and (not use_f3_only) and (not use_f3_fusion):
         try:
             from pro_separator import separate_guitar_mel_roformer, unload_separator_models
 
@@ -418,7 +437,7 @@ def process_audio_to_sng(
             log.warning("Chart pipeline fallback triggered (%s): %s", "lead_stereo =".strip(), exc)
             lead_stereo = None
 
-    if lead_stereo is None:
+    if lead_stereo is None and stems is not None:
         if "guitar" in stems:
             lead_stereo, _ = build_smart_lead_stem(stems, sr=SAMPLE_RATE)
         elif "other" in stems:
@@ -427,9 +446,9 @@ def process_audio_to_sng(
             lead_stereo = None
     lead_mono = lead_stereo.mean(axis=0).astype(np.float32) if lead_stereo is not None else full_mix_mono
 
-    say("inferring", 54, "Analizando tempo neural (Beat This!) y Pro Drums V11 (Conformer 46M + STRUM + Refiner V10/V11)...")
     drum_extras: dict = {}
-    if want_drums:
+    if want_drums and not use_f3_only:
+        say("inferring", 46, "Analizando tempo neural (Beat This!) y Pro Drums IA...")
         probs, active_drum_thresholds, drumsep_used, active_drums_mode = infer_pro_drums_probs(
             drums_stereo,
             onnx_sess,
@@ -453,122 +472,118 @@ def process_audio_to_sng(
             extras_out=drum_extras,
             on_drumsep=lambda: say(
                 "inferring",
-                60,
-                "Refinando batería por pieza con DrumSep + Pro Drums V12 Clean (Conformer V12 + Refiner V11 2-Pass)..."
-                if drums_mode == "v12_clean"
-                else (
-                    "Refinando batería por pieza con DrumSep + Conformer V11 (46M) + STRUM + Refiner V10/V11..."
-                    if drums_mode == "v11_ens"
-                    else (
-                        "Refinando batería por pieza con DrumSep + STRUM + TomCQT + Refiner V10..."
-                        if drums_mode == "v10_ens"
-                        else (
-                            "Refinando batería por pieza con MDX23C-DrumSep + V8 + TomCQT..."
-                            if drums_mode == "v8_ens"
-                            else (
-                                "Refinando batería por pieza con MDX23C-DrumSep + V7..."
-                                if drums_mode == "v7_ens"
-                                else "Refinando batería por pieza con MDX23C-DrumSep..."
-                            )
-                        )
-                    )
-                ),
+                52,
+                "Refinando batería por pieza con DrumSep + Pro Drums IA...",
             ),
         )
+    elif use_f3_only:
+        probs = np.zeros((max(1, int(round(duration * FPS))), NUM_CLASSES), dtype=np.float32)
+        active_drum_thresholds = [0.5] * NUM_CLASSES
+        drumsep_used = False
+        active_drums_mode = "fretformer_v3"
     else:
         probs = predict_drums_onnx(drums_mono, onnx_sess)
         active_drum_thresholds = [float(x) for x in meta["thresholds"]]
         drumsep_used = False
         active_drums_mode = "v1"
 
-    beats_h, bpm_h, click_h = estimate_smart_beat_grid(
-        probs,
-        drums_mono,
-        lead_mono,
-        duration,
-        bpm_override=bpm_override,
-        full_mix_mono=full_mix_mono,
-    )
-    beat_tracker_used = "heuristic"
-    neural_res = None
-    if use_neural_beats:
-        try:
-            from beat_tracker import track_beats_neural
-
-            neural_res = track_beats_neural(
-                full_mix_mono,
-                duration,
-                sr=SAMPLE_RATE,
-                bpm_override=bpm_override,
-                device="cpu" if used_roformer else demucs_device,
-            )
-        except Exception as exc:
-            log.warning("Chart pipeline fallback triggered (%s): %s", "neural_res =".strip(), exc)
-            neural_res = None
-
-    def _project_downbeat(dst_beats: list[float], src_beats: list[float], src_db_p: int, ts: int) -> int:
-        ts_safe = max(1, int(ts))
-        if not dst_beats or not src_beats:
-            return int(src_db_p) % ts_safe
-        src_idx = int(src_db_p) % ts_safe
-        if src_idx + ts_safe < len(src_beats):
-            src_idx += ts_safe
-        if src_idx >= len(src_beats):
-            return int(src_db_p) % ts_safe
-        t_db = float(src_beats[src_idx])
-        return int(np.argmin(np.abs(np.asarray(dst_beats, dtype=np.float64) - t_db))) % ts_safe
-
-    time_sig = 4
-    if bpm_override is not None:
-        beats, bpm, is_click = beats_h, round(float(bpm_h), 3), True
-        downbeat_p = _align_downbeat(beats, probs, fps=FPS)
-        if neural_res is not None:
-            beats_bt, bpm_bt, db_bt, _, ts_bt = neural_res
-            time_sig = int(ts_bt)
-            if abs(bpm_bt - bpm) <= 0.05 * bpm or abs(bpm_bt * 0.5 - bpm) <= 0.05 * bpm:
-                beat_tracker_used = "smart+beat_this"
-                downbeat_p = _project_downbeat(beats, beats_bt, int(db_bt), time_sig)
-    elif click_h and (neural_res is None or neural_res[3]):
-        beats, bpm, is_click = beats_h, round(float(bpm_h), 3), True
-        if abs(bpm - round(bpm)) <= 0.08:
-            bpm = float(round(bpm))
-            dt_clean = 60.0 / bpm
-            phase_anchor = beats[1] if (len(beats) >= 2 and beats[0] <= 1e-6) else (beats[0] if beats else 0.0)
-            beats = _build_steady_beats(phase_anchor, dt_clean, duration)
-        downbeat_p = _align_downbeat(beats, probs, fps=FPS)
-        if neural_res is not None:
-            beats_bt, bpm_bt, db_bt, _, ts_bt = neural_res
-            time_sig = int(ts_bt)
-            if abs(bpm_bt - bpm) <= 0.05 * bpm or abs(bpm_bt * 0.5 - bpm) <= 0.05 * bpm:
-                beat_tracker_used = "smart+beat_this"
-                downbeat_p = _project_downbeat(beats, beats_bt, int(db_bt), time_sig)
-    elif click_h and neural_res is not None and not neural_res[3] and (0.85 <= neural_res[1] / max(1e-3, bpm_h) <= 1.18):
-        beats_bt, bpm_bt, db_bt, _, ts_bt = neural_res
-        err_h = _beat_grid_alignment_err(beats_h, probs, fps=FPS)
-        err_bt = _beat_grid_alignment_err(beats_bt, probs, fps=FPS)
-        if err_bt <= err_h + 0.002:
-            beats, bpm, downbeat_p, is_click, time_sig = beats_bt, bpm_bt, int(db_bt), False, int(ts_bt)
-            beat_tracker_used = "beat_this_elastic"
-        else:
-            beats, bpm, is_click, time_sig = beats_h, round(float(bpm_h), 3), True, int(ts_bt)
-            downbeat_p = _align_downbeat(beats, probs, fps=FPS)
-            beat_tracker_used = "smart+beat_this"
-    elif neural_res is not None and (0.85 <= neural_res[1] / max(1e-3, bpm_h) <= 1.18):
-        beats, bpm, downbeat_p, is_click, time_sig = neural_res
-        beat_tracker_used = "beat_this" if is_click else "beat_this_elastic"
+    if use_f3_only and bpm_override is None:
+        # Let Fretformer 3 run its native masked-diffusion beat tracker (md-beat-1) directly
+        beats, bpm, is_click, time_sig, downbeat_p = [0.0, 0.5], 120.0, True, 4, 0
+        sync_lines = ["0 = B 120000", "0 = TS 4"]
+        beat_tracker_used = "md_beat_this_f3"
+        downbeat_tick = 0
+        to_tick = make_tick_converter(beats, res=RES)
+        to_sec = make_sec_converter(beats, res=RES)
     else:
-        beats, bpm, is_click = beats_h, bpm_h, click_h
-        downbeat_p = _align_downbeat(beats, probs, fps=FPS)
-    beats, downbeat_p = ensure_beats_start_at_zero(beats, downbeat_p=downbeat_p, time_sig=time_sig)
-    beats, sync_lines = canonicalize_sync_track(beats, res=RES, time_sig=time_sig, downbeat_p=downbeat_p)
-    downbeat_tick = downbeat_p * RES
-    to_tick = make_tick_converter(beats, res=RES)
-    to_sec = make_sec_converter(beats, res=RES)
+        beats_h, bpm_h, click_h = estimate_smart_beat_grid(
+            probs,
+            drums_mono,
+            lead_mono,
+            duration,
+            bpm_override=bpm_override,
+            full_mix_mono=full_mix_mono,
+        )
+        beat_tracker_used = "heuristic"
+        neural_res = None
+        if use_neural_beats:
+            try:
+                from beat_tracker import track_beats_neural
+
+                neural_res = track_beats_neural(
+                    full_mix_mono,
+                    duration,
+                    sr=SAMPLE_RATE,
+                    bpm_override=bpm_override,
+                    device="cpu" if used_roformer else demucs_device,
+                )
+            except Exception as exc:
+                log.warning("Chart pipeline fallback triggered (%s): %s", "neural_res =".strip(), exc)
+                neural_res = None
+
+        def _project_downbeat(dst_beats: list[float], src_beats: list[float], src_db_p: int, ts: int) -> int:
+            ts_safe = max(1, int(ts))
+            if not dst_beats or not src_beats:
+                return int(src_db_p) % ts_safe
+            src_idx = int(src_db_p) % ts_safe
+            if src_idx + ts_safe < len(src_beats):
+                src_idx += ts_safe
+            if src_idx >= len(src_beats):
+                return int(src_db_p) % ts_safe
+            t_db = float(src_beats[src_idx])
+            return int(np.argmin(np.abs(np.asarray(dst_beats, dtype=np.float64) - t_db))) % ts_safe
+
+        time_sig = 4
+        if bpm_override is not None:
+            beats, bpm, is_click = beats_h, round(float(bpm_h), 3), True
+            downbeat_p = _align_downbeat(beats, probs, fps=FPS)
+            if neural_res is not None:
+                beats_bt, bpm_bt, db_bt, _, ts_bt = neural_res
+                time_sig = int(ts_bt)
+                if abs(bpm_bt - bpm) <= 0.05 * bpm or abs(bpm_bt * 0.5 - bpm) <= 0.05 * bpm:
+                    beat_tracker_used = "smart+beat_this"
+                    downbeat_p = _project_downbeat(beats, beats_bt, int(db_bt), time_sig)
+        elif click_h and (neural_res is None or neural_res[3]):
+            beats, bpm, is_click = beats_h, round(float(bpm_h), 3), True
+            if abs(bpm - round(bpm)) <= 0.08:
+                bpm = float(round(bpm))
+                dt_clean = 60.0 / bpm
+                phase_anchor = beats[1] if (len(beats) >= 2 and beats[0] <= 1e-6) else (beats[0] if beats else 0.0)
+                beats = _build_steady_beats(phase_anchor, dt_clean, duration)
+            downbeat_p = _align_downbeat(beats, probs, fps=FPS)
+            if neural_res is not None:
+                beats_bt, bpm_bt, db_bt, _, ts_bt = neural_res
+                time_sig = int(ts_bt)
+                if abs(bpm_bt - bpm) <= 0.05 * bpm or abs(bpm_bt * 0.5 - bpm) <= 0.05 * bpm:
+                    beat_tracker_used = "smart+beat_this"
+                    downbeat_p = _project_downbeat(beats, beats_bt, int(db_bt), time_sig)
+        elif click_h and neural_res is not None and not neural_res[3] and (0.85 <= neural_res[1] / max(1e-3, bpm_h) <= 1.18):
+            beats_bt, bpm_bt, db_bt, _, ts_bt = neural_res
+            err_h = _beat_grid_alignment_err(beats_h, probs, fps=FPS)
+            err_bt = _beat_grid_alignment_err(beats_bt, probs, fps=FPS)
+            if err_bt <= err_h + 0.002:
+                beats, bpm, downbeat_p, is_click, time_sig = beats_bt, bpm_bt, int(db_bt), False, int(ts_bt)
+                beat_tracker_used = "beat_this_elastic"
+            else:
+                beats, bpm, is_click, time_sig = beats_h, round(float(bpm_h), 3), True, int(ts_bt)
+                downbeat_p = _align_downbeat(beats, probs, fps=FPS)
+                beat_tracker_used = "smart+beat_this"
+        elif neural_res is not None and (0.85 <= neural_res[1] / max(1e-3, bpm_h) <= 1.18):
+            beats, bpm, downbeat_p, is_click, time_sig = neural_res
+            beat_tracker_used = "beat_this" if is_click else "beat_this_elastic"
+        else:
+            beats, bpm, is_click = beats_h, bpm_h, click_h
+            downbeat_p = _align_downbeat(beats, probs, fps=FPS)
+        beats, downbeat_p = ensure_beats_start_at_zero(beats, downbeat_p=downbeat_p, time_sig=time_sig)
+        beats, sync_lines = canonicalize_sync_track(beats, res=RES, time_sig=time_sig, downbeat_p=downbeat_p)
+        downbeat_tick = downbeat_p * RES
+        to_tick = make_tick_converter(beats, res=RES)
+        to_sec = make_sec_converter(beats, res=RES)
 
     sections_ev = None
     repeating_secs: list[tuple[int, int, int]] = []
     total_bars = max(0, (len(beats) - downbeat_p) // max(1, time_sig))
-    if use_structure:
+    if use_structure and not (use_f3_only and bpm_override is None):
         try:
             from structure_analyzer import analyze_song_structure
 
@@ -580,22 +595,129 @@ def process_audio_to_sng(
             sections_ev = None
             repeating_secs = []
 
-    if want_drums and sections_ev:
-        probs = _apply_section_drum_dynamics(probs, sections_ev, beats, downbeat_p, fps=FPS)
-    if active_drums_mode in ("v7_ens", "v8_ens", "v10_ens", "v11_ens", "v12_clean"):
-        d_cfg = get_drum_decoder_cfg(active_drums_mode)
-        d_cfg.setdefault("use_dynamic_gap", True)
-        hits = probs_to_hits(
-            probs,
-            active_drum_thresholds,
-            sensitivity=sensitivity,
-            drumsep_envs=drum_extras.get("ds_envs"),
-            bpm=bpm,
-            **d_cfg,
-        )
+    # Optional Fretformer 3 pass (locked to our exact canonical beat grid & SyncTrack)
+    f3_result: dict | None = None
+    used_fretformer_v3 = False
+    if use_f3_only or use_f3_fusion:
+        f3_insts: list[str] = []
+        if want_guitar:
+            f3_insts.append("guitar")
+        if want_drums:
+            f3_insts.append("drums")
+        if want_bass:
+            f3_insts.append("bass")
+        if f3_insts:
+            try:
+                from fretformer_v3 import fuse_drums_v12_probs_with_f3, run_fretformer_v3
+
+                def _f3_prog(st: str, pct: int, msg: str) -> None:
+                    mapped = 30 + int(round(pct * 0.54)) if use_f3_only else 58 + int(round(pct * 0.24))
+                    say(st, min(85, mapped), msg)
+
+                f3_use_native_beats = bool(use_f3_only and bpm_override is None)
+                f3_result = run_fretformer_v3(
+                    stereo,
+                    sr=SAMPLE_RATE,
+                    instruments=f3_insts,
+                    beats=None if f3_use_native_beats else beats,
+                    sync_lines=None if f3_use_native_beats else sync_lines,
+                    bpm=None if f3_use_native_beats else bpm,
+                    resolution=RES,
+                    difficulty="expert",
+                    style="standard",
+                    device="auto",
+                    title=name,
+                    artist=artist,
+                    on_progress=_f3_prog,
+                )
+                if f3_use_native_beats and f3_result and f3_result.get("beats"):
+                    beats = [float(b) for b in f3_result["beats"]]
+                    bpm = float(f3_result.get("bpm") or bpm)
+                    raw_sl = list(f3_result.get("sync_lines") or [])
+                    if raw_sl:
+                        # Strictly sort SyncTrack by (tick, 0 for B else 1) for 0ms Clone Hero sync
+                        parsed_sl = []
+                        for ln in raw_sl:
+                            s_ln = str(ln).strip()
+                            if "=" in s_ln:
+                                try:
+                                    tk_i = int(s_ln.split("=")[0].strip())
+                                    parsed_sl.append((tk_i, 0 if "= B " in s_ln else 1, s_ln))
+                                except Exception:
+                                    pass
+                        parsed_sl.sort(key=lambda x: (x[0], x[1]))
+                        sync_lines = [x[2] for x in parsed_sl]
+                    else:
+                        beats, sync_lines = canonicalize_sync_track(beats, res=RES, time_sig=time_sig, downbeat_p=0)
+                    total_bars = max(1, len(beats) // max(1, time_sig))
+                    to_tick = make_tick_converter(beats, res=RES)
+                    to_sec = make_sec_converter(beats, res=RES)
+                used_fretformer_v3 = True
+            except Exception as exc:
+                log.warning("Fretformer 3 execution failed; falling back to local CH models: %s", exc)
+                f3_result = None
+                used_fretformer_v3 = False
+                if use_f3_only:
+                    # Recover local Pro Drums if F3-only failed unexpectedly
+                    if want_drums and stems is not None:
+                        probs, active_drum_thresholds, drumsep_used, active_drums_mode = infer_pro_drums_probs(
+                            drums_stereo,
+                            onnx_sess,
+                            meta,
+                            drums_v4_sess=drums_v4_sess,
+                            drums_v4_meta=drums_v4_meta,
+                            drums_v5_sess=drums_v5_sess,
+                            drums_v5_meta=drums_v5_meta,
+                            drums_v7_sess=drums_v7_sess,
+                            drums_v7_meta=drums_v7_meta,
+                            drums_v8_sess=drums_v8_sess,
+                            drums_v8_meta=drums_v8_meta,
+                            tom_cqt_sess=tom_cqt_sess,
+                            drum_refiner_v10_sess=drum_refiner_v10_sess,
+                            drum_refiner_v11_sess=drum_refiner_v11_sess,
+                            use_drumsep=use_drumsep,
+                            use_strum_drums=use_strum_drums,
+                            use_conformer_v11=use_conformer_v11,
+                            strum_device=demucs_device,
+                            drums_mode=drums_mode,
+                            extras_out=drum_extras,
+                        )
+                    use_f3_only = False
+
+    f3_drums_data = (f3_result or {}).get("drums")
+    f3_guitar_data = (f3_result or {}).get("guitar")
+    f3_bass_data = (f3_result or {}).get("bass")
+
+    if want_drums and use_f3_only and f3_drums_data and f3_drums_data.get("drum_notes"):
+        drum_notes = list(f3_drums_data["drum_notes"])
+        active_drums_mode = "fretformer_v3"
+    elif want_drums:
+        if use_f3_fusion and f3_drums_data and f3_drums_data.get("class_times"):
+            try:
+                from fretformer_v3 import fuse_drums_v12_probs_with_f3
+
+                probs = fuse_drums_v12_probs_with_f3(probs, f3_drums_data["class_times"], fps=FPS)
+                active_drums_mode = "fusion_v12_f3"
+            except Exception as exc:
+                log.warning("Drums F3 fusion skipped: %s", exc)
+        if sections_ev:
+            probs = _apply_section_drum_dynamics(probs, sections_ev, beats, downbeat_p, fps=FPS)
+        if active_drums_mode in ("v7_ens", "v8_ens", "v10_ens", "v11_ens", "v12_clean", "fusion_v12_f3"):
+            d_cfg = get_drum_decoder_cfg("v12_clean" if active_drums_mode == "fusion_v12_f3" else active_drums_mode)
+            d_cfg.setdefault("use_dynamic_gap", True)
+            hits = probs_to_hits(
+                probs,
+                active_drum_thresholds,
+                sensitivity=sensitivity,
+                drumsep_envs=drum_extras.get("ds_envs"),
+                bpm=bpm,
+                **d_cfg,
+            )
+        else:
+            hits = probs_to_hits(probs, active_drum_thresholds, sensitivity=sensitivity, bpm=bpm, use_dynamic_gap=True)
+        drum_notes = quantize_drum_hits(hits, to_tick, res=RES, to_sec=to_sec)
     else:
-        hits = probs_to_hits(probs, active_drum_thresholds, sensitivity=sensitivity, bpm=bpm, use_dynamic_gap=True)
-    drum_notes = quantize_drum_hits(hits, to_tick, res=RES, to_sec=to_sec) if want_drums else []
+        drum_notes = []
 
     bp_notes = None
     ymt3_notes = None
@@ -658,11 +780,35 @@ def process_audio_to_sng(
     ff2_sections_raw: list[tuple[int, str]] = []
     ff2_hopo_ticks: set[int] = set()
     ff2_tap_ticks: set[int] = set()
+    f3_solos_ticks: list[tuple[int, int]] = []
+    f3_sp_guitar: list[tuple[int, int]] = []
+    f3_sp_drums: list[tuple[int, int]] = list((f3_drums_data or {}).get("star_power") or [])
+    f3_sp_bass: list[tuple[int, int]] = []
     guitar_mode = ""
     g_hopo_probs = None
     g_tap_probs = None
     g_probs_27 = None
-    if want_guitar and stems is not None and use_ff2_direct:
+    if want_guitar and (use_f3_only or use_f3_fusion) and f3_guitar_data and f3_guitar_data.get("notes"):
+        guitar_notes = list(f3_guitar_data["notes"])
+        f3_solos_ticks = list(f3_guitar_data.get("solos") or [])
+        f3_sp_guitar = list(f3_guitar_data.get("star_power") or [])
+        f3_secs = list(f3_guitar_data.get("sections") or [])
+        if len(f3_secs) >= 2:
+            ts_div = max(1, int(time_sig))
+            sections_ev = [
+                {
+                    "tick": int(s["tick"]),
+                    "tick_end": int(f3_secs[i + 1]["tick"]) if i + 1 < len(f3_secs) else max(int(s["tick"]) + RES, len(beats) * RES),
+                    "bar": int(s["tick"]) // max(1, RES * ts_div),
+                    "bar_end": (int(f3_secs[i + 1]["tick"]) if i + 1 < len(f3_secs) else len(beats) * RES) // max(1, RES * ts_div),
+                    "label": str(s["label"]),
+                    "kind": "solo" if "solo" in str(s["label"]).lower() else "other",
+                }
+                for i, s in enumerate(f3_secs)
+            ]
+        guitar_mode = "fretformer_v3"
+        used_guitar_ai = True
+    elif want_guitar and stems is not None and use_ff2_direct:
         say("guitar", 74, "Generando Guitarra IA con Fretformer 2 sobre 6 stems reales...")
         try:
             guitar_notes, ff2_solos_raw, ff2_sections_raw, guitar_v12_info = run_guitar_ff2_direct(
@@ -1046,7 +1192,11 @@ def process_audio_to_sng(
 
     bass_notes: list[dict] = []
     bass_mode = "none"
-    if want_bass and bass_stereo is not None:
+    if want_bass and (use_f3_only or use_f3_fusion) and f3_bass_data and f3_bass_data.get("notes"):
+        bass_notes = list(f3_bass_data["notes"])
+        f3_sp_bass = list(f3_bass_data.get("star_power") or [])
+        bass_mode = "fretformer_v3"
+    elif want_bass and bass_stereo is not None:
         if bass_v1_sess is not None:
             try:
                 from bass_v1_model import BASS_NUM_OUTPUTS, compute_bass_v1_features
@@ -1182,7 +1332,7 @@ def process_audio_to_sng(
             from structure_analyzer import annotate_guitar_hopos, extract_solo_ranges, generate_star_power_phrases
 
             if guitar_notes:
-                if guitar_mode not in (GUITAR_MODE_V12_GEN, GUITAR_MODE_FF2_DIRECT):  # V12 / FF2 predict HOPO/TAP natively
+                if guitar_mode not in (GUITAR_MODE_V12_GEN, GUITAR_MODE_FF2_DIRECT, "fretformer_v3"):  # V12 / FF2 / F3 predict HOPO/TAP natively
                     annotate_guitar_hopos(
                         guitar_notes,
                         res=RES,
@@ -1204,7 +1354,9 @@ def process_audio_to_sng(
                                 n["hopo"] = True
                 hopo_count = sum(1 for n in guitar_notes if n.get("hopo"))
                 tap_count = sum(1 for n in guitar_notes if n.get("tap"))
-                if used_fretformer_v2 and ff2_solos_raw:
+                if f3_solos_ticks:
+                    solo_ranges = list(f3_solos_ticks)
+                elif used_fretformer_v2 and ff2_solos_raw:
                     ff_ranges: list[tuple[int, int]] = []
                     last_g_tk = int(guitar_notes[-1]["tick"])
                     for sb, eb in ff2_solos_raw:
@@ -1216,15 +1368,15 @@ def process_audio_to_sng(
                     solo_ranges = ff_ranges or extract_solo_ranges(sections_ev, guitar_notes, min_notes=12)
                 else:
                     solo_ranges = extract_solo_ranges(sections_ev, guitar_notes, min_notes=12)
-                sp_guitar = generate_star_power_phrases(
+                sp_guitar = f3_sp_guitar or generate_star_power_phrases(
                     [n["tick"] for n in guitar_notes], total_bars, downbeat_tick, res=RES, sections=sections_ev
                 )
             if drum_notes:
-                sp_drums = generate_star_power_phrases(
+                sp_drums = (f3_sp_drums if use_f3_only else []) or generate_star_power_phrases(
                     [tk for tk, _, _ in drum_notes], total_bars, downbeat_tick, res=RES, sections=sections_ev
                 )
             if bass_notes:
-                sp_bass = generate_star_power_phrases(
+                sp_bass = f3_sp_bass or generate_star_power_phrases(
                     [n["tick"] for n in bass_notes], total_bars, downbeat_tick, res=RES, sections=sections_ev
                 )
         except Exception as exc:
@@ -1268,6 +1420,8 @@ def process_audio_to_sng(
     refiner_v11_used = bool(drum_extras.get("refiner_v11_used", False))
     conformer_v11_used = bool(drum_extras.get("conformer_v11_used", False))
     _d_tags = {
+        "fretformer_v3": "Pro Drums (Fretformer 3)",
+        "fusion_v12_f3": "Pro Drums Fusion (CH AI + Fretformer 3)",
         "v12_clean": (
             "Pro Drums V12 Clean (ConformerV12+RefinerV11 2-Pass) + DrumSep"
             if refiner_v11_used
@@ -1287,6 +1441,7 @@ def process_audio_to_sng(
     }
     d_tag = _d_tags.get(active_drums_mode, "Pro Drums + DrumSep" if drumsep_used else "Pro Drums")
     _g_tags = {
+        "fretformer_v3": "Guitar (Fretformer 3)",
         "ff2_direct": "Guitar IA (Fretformer 2)",
         "conformer_v1": "Guitar IA Conformer (Isolated Stem)",
         "v12_gen": "Guitar IA V12 (Transformer + YourMT3+)" if used_yourmt3 else "Guitar IA V12 (Transformer)",
@@ -1308,10 +1463,15 @@ def process_audio_to_sng(
         if (used_roformer and used_mel_guitar)
         else ("BS-Roformer 6s" if used_roformer else ("MDX+HTDemucs 6s" if (vocal_precleaned and has_6s) else ("HTDemucs 6s" if has_6s else "HTDemucs")))
     )
-    b_tag = ("Bass IA V9 (Neural)" if bass_mode == "bass_v1_neural" else "Bass IA") if bass_notes else ""
+    b_tag = (
+        "Bass (Fretformer 3)"
+        if bass_mode == "fretformer_v3"
+        else ("Bass IA V9 (Neural)" if bass_mode == "bass_v1_neural" else "Bass IA")
+    ) if bass_notes else ""
     emhx_tag = "EMHX" if emhx_used else ""
-    tags = [t for t in (sep_tag, d_tag, g_tag, b_tag, emhx_tag) if t]
-    charter_label = f"CH Buscador IA ({' + '.join(tags)})"
+    attr_tag = "Built with Autochart" if used_fretformer_v3 else ""
+    tags = [t for t in (sep_tag if stems is not None else "Melsplit", d_tag, g_tag, b_tag, emhx_tag, attr_tag) if t]
+    charter_label = f"CH AI Studio ({' + '.join(tags)})"
 
     say("packaging", 96, "Generando notes.chart EMHX (12 pistas) y empaquetando .sng...")
     chart_text = render_chart_text(
@@ -1356,6 +1516,8 @@ def process_audio_to_sng(
     }
     summary = {
         "version": "V11",
+        "aiEngine": req_engine,
+        "fretformerV3": used_fretformer_v3,
         "bpm": round(bpm, 1),
         "duration": round(duration, 2),
         "guitarNotes": len(guitar_notes),
